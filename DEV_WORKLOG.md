@@ -30,26 +30,27 @@
    - 新增完整 Android Gradle + Jetpack Compose 项目 `apps/android/`：`FullDeskNative.kt`、`MediaCodecVideoRenderer.kt`（零拷贝 `SurfaceView` H.264/HEVC/AV1 硬解 + Android 11+ `KEY_LOW_LATENCY`）、`GamepadOverlay.kt`（8 向多点触控 WASD 摇杆 + `SharedPreferences` 持久化可拖拽自定义技能按键）、`RemoteSessionScreen.kt`（直点/触控板双模 + 横竖屏锁 + 中文直发 + 实时 RTT/路径 HUD）与 `MainActivity.kt`。
    - 新增 `.github/workflows/build-android.yml`（Ubuntu + `cargo-ndk` `arm64-v8a` + Gradle `assembleRelease` 自动构建 `FullDesk-android-arm64.apk`），并在 `.github/workflows/release.yml` 补齐 macOS Apple Silicon (`macos-14`) 构建、Windows 双层压缩包与 `mobile-ffi` 门禁。
 
-#### 2. 怎么验证（全部实跑通过）
-- **`client/` 工作区**：
-  - `cargo run -p xtask -- architecture` → `OK (12 workspace packages)`；`cargo run -p xtask -- fork-audit` → 退出码 `0`；
-  - `cargo clippy --workspace --all-targets -- -D warnings` → **0 警告**；
-  - `nndesk-infrastructure`（`updater` 15/15、`dev_log_stream` 3/3）、`nndesk-desktop`（`update_manager_lifecycle` 5/5）、`nndesk-ui`（**全部 37 个测试套件 100% 通过**）。
-- **`server/` 工作区**：
-  - `cargo clippy --all-targets -- -D warnings` → **0 警告**；
-  - `cargo test --test update_check --test qos_probe_and_relays` → **4/4 通过**。
-- **`mobile-ffi/` 工作区**：
-  - `cargo clippy --all-targets -- -D warnings` → **0 警告**；
-  - `cargo test`（`mobile_ffi_contract`：Android 键码/虚拟按键映射、中文混排分享口令提取、引擎生命周期）→ **3/3 通过**。
-- **`web/` PWA 静态端**：
-  - `node --check web/app.js` → 退出码 `0`；`web/site.webmanifest` JSON 解析合法。
-- **Windows 正式 `--release` 编译与双层打包（`FullDesk/dist/`）**：
-  - 全量编译 5 个可执行文件（Medium 完整性等级）：`FullDesk.exe`（85.61 MB）、`FullDesk-host.exe`（42.93 MB）、`FullDesk-server.exe`（16.37 MB）、`FullDesk-mcp.exe`（1.16 MB）、`FullDesk-log-collector.exe`（0.79 MB）；
-  - 打出纯净用户客户端包 `FullDesk-windows-x64-client.zip`（52.75 MB）与完整全家桶包 `FullDesk-windows-x64.zip`（60.72 MB，含 `web/`、`deploy/`、`THIRD_PARTY.md`、`LICENSE`），并更新 `dist/SHA256SUMS.txt`。
+#### 2. 怎么验证（本地 + GitHub Actions 云端多端全部实跑验收）
+- **本地工作区验证**：
+  - **`client/`**：`cargo run -p xtask -- architecture` → `OK (12 workspace packages)`；`cargo run -p xtask -- fork-audit` → 退出码 `0`；`cargo clippy --workspace --all-targets -- -D warnings` → **0 警告**；`nndesk-infrastructure`（`updater` 15/15、`dev_log_stream` 3/3）、`nndesk-desktop`（`update_manager_lifecycle` 5/5）、`nndesk-ui`（**全部 37 个测试套件 100% 通过**）。
+  - **`server/`**：`cargo clippy --all-targets -- -D warnings` → **0 警告**；`cargo test --test update_check --test qos_probe_and_relays` → **4/4 通过**。
+  - **`mobile-ffi/`**：`cargo clippy --all-targets -- -D warnings` → **0 警告**；`cargo test`（`mobile_ffi_contract`）→ **3/3 通过**。
+  - **`web/`**：`node --check web/app.js` → 退出码 `0`；`web/site.webmanifest` JSON 合法。
+- **GitHub Actions 云端跨平台实测（`https://github.com/panpasixiongying/FullDesk/actions`）**：
+  - **`Architecture Gate & Core Test Suite`**（12-crate 架构门禁 + Server + Mobile FFI）→ **通过**；
+  - **`FullDesk Android APK CI` (`4cdf8e6`)**：`cargo-ndk` 交叉编译 `libfulldesk_mobile_ffi.so (arm64-v8a)` + Gradle `assembleRelease` → **全部 11 步通过**，已拉回 **`dist/FullDesk-android-arm64.apk`**（31.56 MB，压缩 Artifact 10.63 MB）；
+  - **`Windows x64 Official Release (MSVC)` (`f5080b8`)** → **通过**（Artifact `FullDesk-windows-x64` 114.05 MB，含双层 Zip）；
+  - **`Linux x64 Release` (`f5080b8`)** → **通过**，已拉回 **`dist/FullDesk-linux-x64.tar.gz`**（26.49 MB）；
+  - **`macOS Apple Silicon Release (macos-latest)` (`f5080b8`)**：因 GitHub 公共 `macos arm64` 托管池夜间临时容量紧张超时未分配到机位（`Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times`），非代码问题，白天点一次 `Re-run failed jobs` 即可出包。
+- **本地 `FullDesk/dist/` 全平台交付物清单（全部写入 `SHA256SUMS.txt`）**：
+  - Windows 正式 `--release`（Medium 完整性等级）：`FullDesk.exe`（85.61 MB）、`FullDesk-host.exe`（42.93 MB）、`FullDesk-server.exe`（16.37 MB）、`FullDesk-mcp.exe`（1.16 MB）、`FullDesk-log-collector.exe`（0.79 MB）；
+  - Windows 纯净客户端包 `FullDesk-windows-x64-client.zip`（52.75 MB）与全家桶 `FullDesk-windows-x64.zip`（60.72 MB）；
+  - 原生 Android 安装包 `FullDesk-android-arm64.apk`（31.56 MB）；
+  - Linux 服务端/被控端/MCP 压缩包 `FullDesk-linux-x64.tar.gz`（26.49 MB）。
 
 #### 3. 遗留与下一步
-- Android APK 交叉编译（`arm64-v8a`）与 macOS Apple Silicon 构建已接入 GitHub Actions，首次推送 `main` 后由云端 Runner 自动编译产出并验证。
-- 用户醒来后请记得撤销/轮换本次临时提供的 GitHub Fine-grained PAT，并将仓库外私钥 `FullDesk-update-signing-key-PRIVATE.pem` 做好离线备份。
+- **安全提醒（醒来第一件事）**：请立即在 GitHub 撤销/轮换本次临时提供的 Fine-grained PAT，并将仓库外私钥 `FullDesk-update-signing-key-PRIVATE.pem` 做好离线备份。
+- **macOS 补跑**：白天 GitHub macOS arm64 托管池空闲时，在 Actions 页面对 `FullDesk Release & Architecture CI` 点一次 `Re-run failed jobs` 即可产出 `FullDesk-macos-arm64.tar.gz`。
 
 ---
 
