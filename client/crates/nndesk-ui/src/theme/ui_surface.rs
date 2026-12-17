@@ -1,0 +1,585 @@
+//! 共享表面几何、徽标、空态与原生窗口控制封装，纯展示层且不持有业务状态。
+//!
+//! @author kongweiguang
+
+use std::sync::{
+    Arc, OnceLock,
+    atomic::{AtomicU8, Ordering},
+};
+
+use gpui_kit::{
+    AnyElement, Div, FontWeight, Hsla, Image, ImageFormat, ObjectFit, Pixels, SharedString, Window,
+    assets::IconName, component::Icon, div, img, prelude::*, px,
+};
+#[cfg(not(target_os = "macos"))]
+use gpui_kit::{Role, WindowControlArea, component::Sizable as _};
+use nndesk_domain::{BrandIconStyle, DeviceOs};
+
+use crate::theme::ThemeTokens;
+
+/// 内嵌默认品牌图标：「像素视界」（256×256 透明底 PNG，蓝底白 F + 四角 1:1 满窗取景框 + 电光青节点）。
+const BRAND_LOGO_PIXEL_PNG_BYTES: &[u8] =
+    include_bytes!("../../../../resources/icons/fulldesk-256.png");
+/// 内嵌品牌图标：「流光金标 · 蓝」（256×256 透明底 PNG，极光蓝底 + 白 F + 流光金指针）。
+const BRAND_LOGO_CURSOR_BLUE_PNG_BYTES: &[u8] =
+    include_bytes!("../../../../resources/icons/fulldesk-cursor-blue-256.png");
+/// 内嵌品牌图标：「流光金标 · 白」（256×256 透明底 PNG，陶瓷白底 + 午夜深蓝 F + 流光金指针）。
+const BRAND_LOGO_CURSOR_LIGHT_PNG_BYTES: &[u8] =
+    include_bytes!("../../../../resources/icons/fulldesk-cursor-light-256.png");
+/// 内嵌品牌图标：「流光金标 · 黑」（256×256 透明底 PNG，曜石黑底 + 纯白 F + 流光金指针）。
+const BRAND_LOGO_CURSOR_DARK_PNG_BYTES: &[u8] =
+    include_bytes!("../../../../resources/icons/fulldesk-cursor-dark-256.png");
+
+/// 当前运行期生效的内置品牌图标样式（原子无锁读取，支持全窗口零重启热切换）。
+static ACTIVE_BRAND_ICON_STYLE: AtomicU8 = AtomicU8::new(0);
+
+/// 读取当前全局生效的内置品牌图标样式。
+pub fn active_brand_icon_style() -> BrandIconStyle {
+    BrandIconStyle::from_u8(ACTIVE_BRAND_ICON_STYLE.load(Ordering::Relaxed))
+}
+
+/// 切换全局生效的内置品牌图标样式（所有使用 `brand_mark` 的标题栏与关于页下次重绘即刻生效）。
+pub fn set_active_brand_icon_style(style: BrandIconStyle) {
+    ACTIVE_BRAND_ICON_STYLE.store(style.as_u8(), Ordering::Relaxed);
+}
+
+/// 按指定样式返回对应内嵌 256×256 透明底 PNG 字节，供托盘、原生窗口 HICON 与单测共用单一真值源。
+pub const fn brand_logo_png_bytes_for(style: BrandIconStyle) -> &'static [u8] {
+    match style {
+        BrandIconStyle::PixelFrame => BRAND_LOGO_PIXEL_PNG_BYTES,
+        BrandIconStyle::GoldenCursorBlue => BRAND_LOGO_CURSOR_BLUE_PNG_BYTES,
+        BrandIconStyle::GoldenCursorLight => BRAND_LOGO_CURSOR_LIGHT_PNG_BYTES,
+        BrandIconStyle::GoldenCursorDark => BRAND_LOGO_CURSOR_DARK_PNG_BYTES,
+    }
+}
+
+/// 返回默认内嵌品牌图标的原始 PNG 字节，便于单测校验分辨率与透明通道。
+pub fn brand_logo_png_bytes() -> &'static [u8] {
+    brand_logo_png_bytes_for(BrandIconStyle::PixelFrame)
+}
+
+/// 按指定样式返回全局复用的品牌图标 `Arc<Image>`，确保每种图标仅解码并上传一次 GPU 纹理图集。
+pub fn brand_logo_image_for(style: BrandIconStyle) -> Arc<Image> {
+    static LOGO_PIXEL: OnceLock<Arc<Image>> = OnceLock::new();
+    static LOGO_CURSOR_BLUE: OnceLock<Arc<Image>> = OnceLock::new();
+    static LOGO_CURSOR_LIGHT: OnceLock<Arc<Image>> = OnceLock::new();
+    static LOGO_CURSOR_DARK: OnceLock<Arc<Image>> = OnceLock::new();
+
+    let cell = match style {
+        BrandIconStyle::PixelFrame => &LOGO_PIXEL,
+        BrandIconStyle::GoldenCursorBlue => &LOGO_CURSOR_BLUE,
+        BrandIconStyle::GoldenCursorLight => &LOGO_CURSOR_LIGHT,
+        BrandIconStyle::GoldenCursorDark => &LOGO_CURSOR_DARK,
+    };
+    cell.get_or_init(|| {
+        Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            brand_logo_png_bytes_for(style).to_vec(),
+        ))
+    })
+    .clone()
+}
+
+/// 返回当前生效样式的品牌图标 `Arc<Image>`。
+pub fn brand_logo_image() -> Arc<Image> {
+    brand_logo_image_for(active_brand_icon_style())
+}
+
+/// 构造统一圆角与细边框的内容面板卡片（对应原型 `.panel-card`）。
+pub fn panel_card(theme: ThemeTokens) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .min_w_0()
+        .p(theme.metrics.panel_padding)
+        .gap(px(14.0))
+        .rounded(theme.radius_panel)
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.surface_subtle)
+        .text_color(theme.foreground)
+}
+
+/// 构造带右侧次级说明的区块标题行（对应原型 `.section-title`）。
+pub fn section_header(
+    theme: ThemeTokens,
+    title: impl Into<SharedString>,
+    subtitle: Option<SharedString>,
+) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .min_w_0()
+        .gap(theme.metrics.gap)
+        .child(
+            div()
+                .text_size(theme.text_sm)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.foreground)
+                .child(title.into()),
+        )
+        .when_some(subtitle, |row, subtitle| {
+            row.child(
+                div()
+                    .text_size(theme.text_xs)
+                    .text_color(theme.subtle)
+                    .child(subtitle),
+            )
+        })
+}
+
+/// 按指定样式渲染 FullDesk 品牌图标（用于「设置 → 常规」多款图标实时预览选择器）。
+pub fn brand_mark_for(size_px: f32, style: BrandIconStyle) -> Div {
+    div()
+        .w(px(size_px))
+        .h(px(size_px))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            img(brand_logo_image_for(style))
+                .w(px(size_px))
+                .h(px(size_px))
+                .object_fit(ObjectFit::Contain),
+        )
+}
+
+/// 渲染当前已选样式的 FullDesk 品牌图标（内嵌 256×256 透明底 PNG，高 DPI 下边缘平滑锐利）。
+///
+/// 在主控台 `22px`、会话顶栏 `20px` 与关于页 `40px` 尺寸下复用全局缓存 `Arc<Image>`，随用户切换即时生效。
+pub fn brand_mark(size_px: f32) -> Div {
+    brand_mark_for(size_px, active_brand_icon_style())
+}
+
+/// 渲染 `7px` 在线/离线状态圆点。
+pub fn status_dot(theme: ThemeTokens, online: bool) -> Div {
+    div()
+        .w(px(7.0))
+        .h(px(7.0))
+        .flex_shrink_0()
+        .rounded_full()
+        .bg(if online {
+            theme.success_dot
+        } else {
+            theme.os_offline
+        })
+}
+
+/// 渲染侧栏、设备清单与局域网列表的 `20px` 原创几何系统图标（Windows 四宫格 / macOS 极简显示器 / Linux 终端，离线态柔和灰）。
+pub fn os_badge(theme: ThemeTokens, os: DeviceOs, online: bool) -> Div {
+    let bg = if !online {
+        theme.os_offline
+    } else {
+        match os {
+            DeviceOs::Windows => theme.os_windows,
+            DeviceOs::MacOs => theme.os_macos,
+            DeviceOs::Linux => theme.os_linux,
+            DeviceOs::Unknown => theme.muted,
+        }
+    };
+    let fg = theme.primary_foreground;
+    let glyph: AnyElement = match os {
+        DeviceOs::Windows => {
+            let pane = || div().w(px(4.5)).h(px(4.5)).rounded(px(1.0)).bg(fg);
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(1.5))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(1.5))
+                        .child(pane())
+                        .child(pane()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(1.5))
+                        .child(pane())
+                        .child(pane()),
+                )
+                .into_any_element()
+        }
+        DeviceOs::MacOs => div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(
+                div()
+                    .w(px(12.0))
+                    .h(px(8.5))
+                    .rounded(px(1.8))
+                    .border(px(1.4))
+                    .border_color(fg),
+            )
+            .child(div().w(px(2.0)).h(px(1.5)).bg(fg))
+            .child(div().w(px(6.5)).h(px(1.4)).rounded_full().bg(fg))
+            .into_any_element(),
+        DeviceOs::Linux => Icon::new(IconName::SquareTerminal)
+            .size(px(12.0))
+            .text_color(fg)
+            .into_any_element(),
+        DeviceOs::Unknown => Icon::new(IconName::Monitor)
+            .size(px(11.5))
+            .text_color(fg)
+            .into_any_element(),
+    };
+
+    div()
+        .w(px(20.0))
+        .h(px(20.0))
+        .flex_shrink_0()
+        .rounded(px(5.0))
+        .bg(bg)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(glyph)
+}
+
+/// 渲染轻量强调标签（如侧栏 `LAN` / `P2P` 或预设 `144Hz` / `4:4:4`）。
+pub fn soft_tag(theme: ThemeTokens, text: impl Into<SharedString>) -> Div {
+    div()
+        .px(px(5.0))
+        .py(px(1.0))
+        .flex_shrink_0()
+        .rounded(theme.radius_sm)
+        .bg(theme.accent_soft)
+        .text_color(theme.accent)
+        .text_size(px(10.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(text.into())
+}
+
+/// 渲染等宽轻元数据徽标（如 `Iroh Direct · 4 ms`、`NVENC HEVC 10-bit`）。
+pub fn mono_meta_badge(theme: ThemeTokens, text: impl Into<SharedString>) -> Div {
+    div()
+        .px(px(8.0))
+        .py(px(2.0))
+        .flex_shrink_0()
+        .rounded(theme.radius_sm)
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.surface_subtle)
+        .font_family(ThemeTokens::mono_font_family())
+        .text_size(theme.text_xs)
+        .text_color(theme.muted)
+        .child(text.into())
+}
+
+/// 渲染在线/离线状态胶囊（深色模式附细描边避免融进窗口底色，在线态保持高对比白字配绿点）。
+pub fn status_pill(theme: ThemeTokens, online: bool, label: impl Into<SharedString>) -> Div {
+    let (bg, fg) = theme.status_pill_colors(online);
+    let border = if online {
+        theme.success_pill_border
+    } else {
+        theme.border
+    };
+    div()
+        .px(px(10.0))
+        .py(px(3.0))
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .flex_shrink_0()
+        .rounded_full()
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .text_color(fg)
+        .text_size(theme.text_xs)
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(status_dot(theme, online))
+        .child(label.into())
+}
+
+/// 渲染结构化空态容器，用于无设备、无发现节点或无传输任务时清晰引导下一步。
+pub fn empty_state(
+    theme: ThemeTokens,
+    icon: IconName,
+    title: impl Into<SharedString>,
+    detail: Option<SharedString>,
+) -> Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(theme.metrics.gap_sm)
+        .px(theme.metrics.panel_padding)
+        .py(theme.metrics.section_gap)
+        .text_center()
+        .child(
+            Icon::new(icon)
+                .size(theme.metrics.icon_size)
+                .text_color(theme.muted),
+        )
+        .child(
+            div()
+                .text_size(theme.text_sm)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.foreground)
+                .child(title.into()),
+        )
+        .when_some(detail, |box_el, detail| {
+            box_el.child(
+                div()
+                    .text_size(theme.text_xs)
+                    .text_color(theme.muted)
+                    .child(detail),
+            )
+        })
+}
+
+/// macOS 系统原生红绿灯窗口控制区左侧预留宽度（逻辑像素）。
+pub const MACOS_TRAFFIC_LIGHT_INSET_PX: f32 = 76.0;
+/// 非 macOS 主控台标题栏默认左侧内边距（逻辑像素）。
+pub const CONSOLE_TITLEBAR_LEFT_INSET_PX: f32 = 14.0;
+/// 非 macOS 远程会话顶栏默认左侧内边距（逻辑像素）。
+pub const SESSION_TOPBAR_LEFT_INSET_PX: f32 = 10.0;
+/// 控制中心菜单右缘相对于右侧窗口控制区/窗口边缘的视觉留白（逻辑像素）。
+pub const CONTROL_CENTER_RIGHT_MARGIN_PX: f32 = 10.0;
+
+/// 跨平台标题栏/会话顶栏布局预算：统一描述左侧红绿灯避让、右侧原生三键显隐与右侧宽度占用。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TitlebarLayoutBudget {
+    pub left_inset_px: f32,
+    pub right_edge_padding_px: f32,
+    pub show_right_window_controls: bool,
+    pub right_controls_width_px: f32,
+}
+
+/// 按目标平台与窗口按钮数计算通用标题栏布局预算（纯函数，便于跨平台单测验证）。
+pub fn titlebar_layout_budget(
+    os: DeviceOs,
+    default_left_inset_px: f32,
+    window_control_width_px: f32,
+    control_button_count: usize,
+) -> TitlebarLayoutBudget {
+    if os == DeviceOs::MacOs {
+        TitlebarLayoutBudget {
+            left_inset_px: MACOS_TRAFFIC_LIGHT_INSET_PX,
+            right_edge_padding_px: CONTROL_CENTER_RIGHT_MARGIN_PX,
+            show_right_window_controls: false,
+            right_controls_width_px: 0.0,
+        }
+    } else {
+        TitlebarLayoutBudget {
+            left_inset_px: default_left_inset_px,
+            right_edge_padding_px: 0.0,
+            show_right_window_controls: true,
+            right_controls_width_px: window_control_width_px.max(0.0)
+                * (control_button_count as f32),
+        }
+    }
+}
+
+/// 计算主控台 `40px` 自定义标题栏的平台布局预算。
+pub fn console_titlebar_budget(
+    os: DeviceOs,
+    window_control_width_px: f32,
+    control_button_count: usize,
+) -> TitlebarLayoutBudget {
+    titlebar_layout_budget(
+        os,
+        CONSOLE_TITLEBAR_LEFT_INSET_PX,
+        window_control_width_px,
+        control_button_count,
+    )
+}
+
+/// 计算远程桌面会话 `36px` 超薄顶栏的平台布局预算。
+pub fn session_topbar_budget(
+    os: DeviceOs,
+    window_control_width_px: f32,
+    control_button_count: usize,
+) -> TitlebarLayoutBudget {
+    titlebar_layout_budget(
+        os,
+        SESSION_TOPBAR_LEFT_INSET_PX,
+        window_control_width_px,
+        control_button_count,
+    )
+}
+
+/// 计算控制中心弹出菜单的右锚点偏移（按实际右侧窗口控制区宽度动态计算，杜绝 macOS 菜单右偏）。
+pub fn control_center_right_offset_px(
+    os: DeviceOs,
+    fullscreen: bool,
+    window_control_width_px: f32,
+    control_button_count: usize,
+) -> f32 {
+    if fullscreen {
+        return 16.0;
+    }
+    let budget = session_topbar_budget(os, window_control_width_px, control_button_count);
+    if budget.show_right_window_controls {
+        budget.right_controls_width_px + CONTROL_CENTER_RIGHT_MARGIN_PX
+    } else {
+        budget.right_edge_padding_px
+    }
+}
+
+/// 统计当前窗口实际展示的右侧系统控制按钮数量（最小化/最大化/关闭）。
+pub fn visible_window_control_count(window: &Window) -> usize {
+    let supported = window.window_controls();
+    1 + usize::from(supported.minimize) + usize::from(supported.maximize)
+}
+
+/// 渲染顶栏右侧细竖分隔线。
+pub fn titlebar_separator(theme: ThemeTokens) -> Div {
+    div()
+        .w(px(1.0))
+        .h(px(14.0))
+        .mx(px(4.0))
+        .flex_shrink_0()
+        .bg(theme.border)
+}
+
+/// 渲染原生无框窗口控制按钮组（最小化 / 最大化还原 / 关闭），命中交给平台 `WindowControlArea`。
+///
+/// macOS 平台由系统原生红绿灯承担窗口控制，此处保持空输出杜绝右侧重复三键。
+pub fn native_window_controls(
+    id_prefix: &'static str,
+    height: Pixels,
+    window: &Window,
+    theme: ThemeTokens,
+) -> AnyElement {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (id_prefix, height, window, theme);
+        div().into_any_element()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let supported = window.window_controls();
+        let mut controls = div()
+            .id((id_prefix, 0u32))
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_shrink_0()
+            .h(height);
+
+        if supported.minimize {
+            controls = controls.child(window_control_button(
+                (id_prefix, 1u32),
+                WindowControlArea::Min,
+                IconName::WindowMinimize,
+                "最小化窗口",
+                height,
+                false,
+                theme,
+            ));
+        }
+
+        if supported.maximize {
+            let (icon, label) = if window.is_maximized() {
+                (IconName::WindowRestore, "还原窗口")
+            } else {
+                (IconName::WindowMaximize, "最大化窗口")
+            };
+            controls = controls.child(window_control_button(
+                (id_prefix, 2u32),
+                WindowControlArea::Max,
+                icon,
+                label,
+                height,
+                false,
+                theme,
+            ));
+        }
+
+        controls
+            .child(window_control_button(
+                (id_prefix, 3u32),
+                WindowControlArea::Close,
+                IconName::WindowClose,
+                "关闭窗口",
+                height,
+                true,
+                theme,
+            ))
+            .into_any_element()
+    }
+}
+
+/// 渲染单个系统窗口控制按钮，关闭按钮悬停采用语义窗口关闭红底配高对比白字。
+#[cfg(not(target_os = "macos"))]
+fn window_control_button(
+    id: (&'static str, u32),
+    area: WindowControlArea,
+    icon: IconName,
+    aria_label: &'static str,
+    height: Pixels,
+    is_close: bool,
+    theme: ThemeTokens,
+) -> AnyElement {
+    let hover_bg: Hsla = if is_close {
+        theme.window_close_hover
+    } else {
+        theme.hover
+    };
+    let active_bg: Hsla = if is_close {
+        theme.window_close_hover.opacity(0.85)
+    } else {
+        theme.selected
+    };
+    let hover_fg: Hsla = if is_close {
+        theme.primary_foreground
+    } else {
+        theme.foreground
+    };
+
+    div()
+        .id(id)
+        .w(theme.metrics.window_control_width)
+        .h(height)
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .text_color(theme.muted)
+        .role(Role::Button)
+        .aria_label(aria_label)
+        .window_control_area(area)
+        .hover(move |style| style.bg(hover_bg).text_color(hover_fg))
+        .active(move |style| style.bg(active_bg).text_color(hover_fg))
+        .child(Icon::new(icon).small())
+        .into_any_element()
+}
+
+/// 渲染全局统一的语义浮层提示胶囊（带语义图标、清晰背景对比度与最大宽度防溢出）。
+pub fn toast_pill(
+    theme: ThemeTokens,
+    icon: IconName,
+    bg: Hsla,
+    fg: Hsla,
+    border: Hsla,
+    text: impl Into<SharedString>,
+) -> AnyElement {
+    div()
+        .max_w(px(520.0))
+        .px(px(14.0))
+        .py(px(8.0))
+        .rounded_full()
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .text_color(fg)
+        .text_size(theme.text_xs)
+        .shadow_lg()
+        .flex()
+        .items_center()
+        .gap(px(7.0))
+        .child(div().flex_shrink_0().child(Icon::new(icon).size(px(14.0))))
+        .child(div().min_w_0().truncate().child(text.into()))
+        .into_any_element()
+}

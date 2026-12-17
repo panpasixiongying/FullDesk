@@ -1,0 +1,13 @@
+# FullDesk Server 自动 HTTPS 反向代理示例（Caddy 2）
+# 将 desk.example.com 替换为你的域名并解析到服务器公网 IP，Caddy 自动申请并续签 TLS 证书。
+# 启用 HTTPS 后，iOS Safari / Android Chrome 访问 https://desk.example.com/web/ 即可免安装 WebRTC 远控！
+
+desk.example.com {
+    encode gzip zstd
+
+    # 同源反代 HTTP API、WebSocket/WebRTC 信令、/relay 中继与 /web/ PWA 静态页
+    reverse_proxy fulldesk-server:21116 {
+        header_up X-Forwarded-Proto {scheme}
+        header_up X-Forwarded-For {remote_host}
+    }
+}

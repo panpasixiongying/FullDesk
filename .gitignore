@@ -1,0 +1,31 @@
+# Build outputs & local release staging
+/dist/
+/release-stage/
+**/target/
+*.log
+*.old
+*.old.*
+.stale/
+_demo_*/
+
+# Local OS / editor clutter
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.tmp
+
+# Secrets & signing keys (NEVER commit)
+*.pem
+*.key
+*.keystore
+*.jks
+.env
+.env.*
+
+# Android / Gradle build outputs
+apps/android/.gradle/
+apps/android/build/
+apps/android/app/build/
+apps/android/local.properties
+apps/android/app/src/main/jniLibs/

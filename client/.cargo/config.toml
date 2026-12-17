@@ -1,0 +1,8 @@
+# @author kongweiguang
+
+# 默认按宿主机全部逻辑核心并发构建（不再硬编码 jobs = 4 限速）
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "link-arg=-Wl,--exclude-all-symbols"]
+
+[alias]
+xtask = "run --package xtask --"

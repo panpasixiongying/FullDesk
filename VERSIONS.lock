@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "updated_at": "2026-12-17",
+  "policy": "UPSTREAM_COMPAT_DEVELOPMENT_PLAN.md",
+  "client": {
+    "upstream_repo": "https://github.com/kongweiguang/nndesk.git",
+    "upstream_baseline": "v0.1.28",
+    "upstream_commit": "f9408472fa1222496c3790bab02d28eba6f101ef",
+    "fork_commit": "f87a33ca3ddc566aa4f926dc5234c1b62a1553e0",
+    "synced_tag": "synced/client-v0.1.28"
+  },
+  "server": {
+    "upstream_repo": "https://github.com/kongweiguang/nndesk-server.git",
+    "upstream_baseline": "v0.1.6",
+    "upstream_commit": "272909b5567c84c6ac9ce42a8b842d2ce95418aa",
+    "fork_commit": "ec6841eef83fadbbb3b3a860474c05ec8a45e20d",
+    "synced_tag": "synced/server-v0.1.6"
+  }
+}

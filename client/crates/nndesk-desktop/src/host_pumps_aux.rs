@@ -1,0 +1,746 @@
+//! 桌面内嵌被控端 Plane 1 Datagram 接收泵、250ms 双向剪贴板轮询泵与静止感知 ABR 循环（`host_pumps` 辅助子模块）。
+//!
+//! @author kongweiguang
+
+#[path = "host_pumps_audio.rs"]
+mod audio;
+
+pub(crate) use audio::spawn_audio_tx_task;
+
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use crossbeam_channel::Receiver;
+use nndesk_application::{
+    AppError, ControlMessage, HostSessionOrchestrator, SessionTopologySyncState, SystemControlKind,
+    ports::{
+        media::{
+            AudioFrame, AudioPlayer, CursorInfo, DisplayInfo, EncodedFrame, EncoderConfig,
+            InputInjector,
+        },
+        system::ClipboardPort,
+        transport::PeerTransport,
+    },
+};
+use nndesk_domain::{AccessMode, SessionId};
+use nndesk_media::{
+    CaptureFactory, HostMediaRunner, STREAM_AUDIO_SAMPLE_RATE,
+    capture::is_display_resolution_drifted,
+};
+use nndesk_protocol::DatagramPacket;
+use nndesk_protocol::DisplayDescriptor;
+use nndesk_transport::{
+    AbrController, FrameAckBackpressureTracker, FrameAckObservation, IrohPeerTransport,
+};
+use tokio::{sync::mpsc, task::JoinHandle};
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, trace};
+
+use crate::{host_ext_handlers::WebRtcSessionSlot, shared_peer::now_unix_us};
+
+/// Plane 1（及 WebRTC `nndesk-media`）Datagram 接收泵装配参数包。
+pub(crate) struct DatagramRxArgs {
+    pub peer_dgram: Arc<IrohPeerTransport>,
+    pub webrtc_slot: WebRtcSessionSlot,
+    pub webrtc_dgram_rx: mpsc::Receiver<DatagramPacket>,
+    pub injector_dgram: Arc<Mutex<Box<dyn InputInjector>>>,
+    pub runner_dgram: Arc<Mutex<Option<HostMediaRunner>>>,
+    pub mic_enabled_dgram: Arc<AtomicBool>,
+    pub intercom_enabled_dgram: Arc<AtomicBool>,
+    pub mic_player_dgram: Arc<Mutex<Option<Box<dyn AudioPlayer>>>>,
+    pub input_uipi_blocked: Arc<AtomicBool>,
+    pub granted_mode: AccessMode,
+    pub cancel_dgram: CancellationToken,
+}
+
+/// 生成桌面被控端主屏 Plane 2 零拷贝视频入队泵与 Plane 0 光标形状增量同步泵。
+pub(crate) fn spawn_primary_video_and_cursor_bridges(
+    peer: &Arc<IrohPeerTransport>,
+    webrtc_slot: &WebRtcSessionSlot,
+    subordinate_runners: &super::SubordinateDisplayMap,
+    encoded_rx_slot: &Arc<Mutex<Receiver<EncodedFrame>>>,
+    cursor_rx_slot: &Arc<Mutex<Receiver<CursorInfo>>>,
+    session_cancel: &CancellationToken,
+    tasks: &mut Vec<JoinHandle<()>>,
+) {
+    let video_bridge_cancel = session_cancel.clone();
+    let encoded_slot_bridge = Arc::clone(encoded_rx_slot);
+    let peer_video = Arc::clone(peer);
+    let seq_video = subordinate_runners.clone();
+    tasks.push(tokio::task::spawn_blocking(move || {
+        while !video_bridge_cancel.is_cancelled() {
+            let rx = encoded_slot_bridge
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            match rx.recv_timeout(Duration::from_millis(25)) {
+                Ok(frame) => {
+                    if let Err(err) = seq_video.send_sequenced_video_frame_owned(
+                        &peer_video,
+                        frame.header,
+                        frame.payload,
+                    ) {
+                        debug!("被控端发送视频帧结束：{err}");
+                        break;
+                    }
+                }
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+        }
+    }));
+
+    let peer_cursor = Arc::clone(peer);
+    let slot_cursor = webrtc_slot.clone();
+    let cancel_cursor = session_cancel.clone();
+    let cursor_slot_tx = Arc::clone(cursor_rx_slot);
+    tasks.push(tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_millis(20));
+        loop {
+            tokio::select! {
+                _ = cancel_cursor.cancelled() => break,
+                _ = interval.tick() => {
+                    let rx = cursor_slot_tx
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone();
+                    while let Ok(cursor) = rx.try_recv() {
+                        if let Some(shape) = cursor.shape_update
+                            && slot_cursor
+                                .send_control_prefer_p2p(&peer_cursor, &ControlMessage::CursorShape(shape))
+                                .await
+                                .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }));
+}
+
+/// 生成单会话 Plane 1 Datagram 接收泵（回传真实 `host_encode_us`，兼容 WebRTC `nndesk-media` 升级后入站包）。
+pub(crate) fn spawn_datagram_rx_task(mut args: DatagramRxArgs) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut gamepad_hub = nndesk_infrastructure::VirtualGamepadHub::new();
+        let mut vigem_injector = nndesk_infrastructure::ViGemInjector::new();
+        let mut frame_ack_tracker = FrameAckBackpressureTracker::new();
+        let peer_ack_key = args.peer_dgram.video_backpressure_hub().allocate_peer_key();
+        loop {
+            let pkt = tokio::select! {
+                _ = args.cancel_dgram.cancelled() => break,
+                maybe_p2p = args.webrtc_dgram_rx.recv() => match maybe_p2p {
+                    Some(pkt) => pkt,
+                    None => match args.peer_dgram.recv_datagram().await {
+                        Ok(Some(pkt)) => pkt,
+                        Ok(None) | Err(_) => break,
+                    },
+                },
+                received = args.peer_dgram.recv_datagram() => match received {
+                    Ok(Some(pkt)) => pkt,
+                    Ok(None) | Err(_) => break,
+                }
+            };
+            match pkt {
+                DatagramPacket::MouseMove {
+                    display_id,
+                    x_norm,
+                    y_norm,
+                    ..
+                } if args.granted_mode == AccessMode::FullControl => {
+                    let res = {
+                        let mut inj = args
+                            .injector_dgram
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        inj.inject_mouse_move(display_id, x_norm, y_norm)
+                    };
+                    sync_uipi_blocked_edge(
+                        &args.peer_dgram,
+                        &args.webrtc_slot,
+                        &args.input_uipi_blocked,
+                        res,
+                    );
+                }
+                DatagramPacket::MouseRelative { dx, dy, .. }
+                    if args.granted_mode == AccessMode::FullControl =>
+                {
+                    let res = {
+                        let mut inj = args
+                            .injector_dgram
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        inj.inject_mouse_relative(dx, dy)
+                    };
+                    sync_uipi_blocked_edge(
+                        &args.peer_dgram,
+                        &args.webrtc_slot,
+                        &args.input_uipi_blocked,
+                        res,
+                    );
+                }
+                DatagramPacket::MicAudio {
+                    seq,
+                    timestamp_us,
+                    channels,
+                    frame_ms,
+                    payload,
+                } if args.granted_mode == AccessMode::FullControl
+                    && (args.mic_enabled_dgram.load(Ordering::Relaxed)
+                        || args.intercom_enabled_dgram.load(Ordering::Relaxed)) =>
+                {
+                    let frame = AudioFrame {
+                        seq,
+                        timestamp_us,
+                        sample_rate: STREAM_AUDIO_SAMPLE_RATE,
+                        channels,
+                        frame_ms,
+                        payload,
+                    };
+                    let mut guard = args
+                        .mic_player_dgram
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    if let Some(player) = guard.as_mut() {
+                        let _ = player.play(&frame);
+                    }
+                }
+                DatagramPacket::TelemetryPing { seq, client_ts_us } => {
+                    let host_encode_us = args
+                        .runner_dgram
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .map_or(0, |r| r.stats().last_encode_time_us);
+                    let pong = DatagramPacket::TelemetryPong {
+                        seq,
+                        client_ts_us,
+                        host_rx_us: now_unix_us(),
+                        host_encode_us,
+                    };
+                    let _ = args
+                        .webrtc_slot
+                        .send_datagram_prefer_p2p(&args.peer_dgram, &pong)
+                        .await;
+                }
+                DatagramPacket::GamepadState {
+                    seq,
+                    controller_index,
+                    buttons,
+                    left_trigger,
+                    right_trigger,
+                    thumb_lx,
+                    thumb_ly,
+                    thumb_rx,
+                    thumb_ry,
+                } if args.granted_mode == AccessMode::FullControl => {
+                    let report = nndesk_infrastructure::VirtualGamepadReport {
+                        seq,
+                        controller_index,
+                        buttons,
+                        left_trigger,
+                        right_trigger,
+                        thumb_lx,
+                        thumb_ly,
+                        thumb_rx,
+                        thumb_ry,
+                    };
+                    if gamepad_hub.submit(report) {
+                        let _ = vigem_injector.apply(report);
+                    }
+                }
+                DatagramPacket::FrameAck {
+                    display_id,
+                    last_rendered_frame_seq,
+                    decode_queue_depth,
+                    render_time_us,
+                    dropped_since_last_ack,
+                } => {
+                    let (sent_seq, target_fps) = {
+                        let guard = args
+                            .runner_dgram
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        guard.as_ref().map_or((0, 60), |r| {
+                            (r.next_frame_seq().saturating_sub(1), r.target_fps())
+                        })
+                    };
+                    if sent_seq > 0 {
+                        frame_ack_tracker.record_frame_sent(display_id, sent_seq);
+                    }
+                    let decision = frame_ack_tracker.on_frame_ack(
+                        FrameAckObservation {
+                            display_id,
+                            last_rendered_frame_seq,
+                            decode_queue_depth,
+                            render_time_us,
+                            dropped_since_last_ack,
+                            observed_at: Instant::now(),
+                        },
+                        target_fps,
+                    );
+                    if decision.accepted {
+                        args.peer_dgram
+                            .video_backpressure_hub()
+                            .report_peer_viewer_lag(
+                                display_id,
+                                peer_ack_key,
+                                decision.estimated_viewer_lag,
+                            );
+                        trace!(
+                            display_id,
+                            last_rendered_frame_seq,
+                            decode_queue_depth,
+                            render_time_us,
+                            dropped_since_last_ack,
+                            in_flight = decision.in_flight_frames,
+                            level = ?decision.level,
+                            action = ?decision.action,
+                            viewer_lag_ms = decision.estimated_viewer_lag.as_millis() as u64,
+                            "桌面被控端接收 FrameAck 背压反馈"
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        args.peer_dgram
+            .video_backpressure_hub()
+            .clear_peer_viewer_lags(peer_ack_key);
+        gamepad_hub.reset_all();
+        vigem_injector.reset_all();
+    })
+}
+
+/// 非阻塞保序同步被控端输入注入的 UIPI 提权拦截态：通过连接级 FIFO 控制队列在状态边沿上报一次通知，
+/// 杜绝 Plane 1 Datagram 接收循环阻塞、边沿乱序与无界任务堆积。
+fn sync_uipi_blocked_edge(
+    peer: &IrohPeerTransport,
+    webrtc_slot: &WebRtcSessionSlot,
+    uipi_blocked: &AtomicBool,
+    result: Result<(), AppError>,
+) {
+    match result {
+        Ok(()) if uipi_blocked.swap(false, Ordering::AcqRel) => {
+            let _ = webrtc_slot.try_enqueue_or_p2p(
+                peer,
+                ControlMessage::SystemControlAck {
+                    action: SystemControlKind::InputElevationRequired,
+                    accepted: true,
+                    detail: None,
+                },
+            );
+        }
+        Err(AppError::PermissionDenied(reason)) if !uipi_blocked.swap(true, Ordering::AcqRel) => {
+            let _ = webrtc_slot.try_enqueue_or_p2p(
+                peer,
+                ControlMessage::SystemControlAck {
+                    action: SystemControlKind::InputElevationRequired,
+                    accepted: false,
+                    detail: Some(reason),
+                },
+            );
+        }
+        _ => {}
+    }
+}
+
+/// 被控端剪贴板变化轮询发送泵参数包。
+pub(crate) struct ClipboardTxArgs {
+    pub clipboard: Arc<dyn ClipboardPort>,
+    pub system_clipboard: Option<Arc<nndesk_infrastructure::SystemClipboardPort>>,
+    pub file_guard: Arc<nndesk_infrastructure::HostFileAccessGuard>,
+    pub local_clip_shelf: Arc<nndesk_application::tools::VirtualClipboardShelf>,
+    pub orchestrator: Arc<nndesk_application::HostSessionOrchestrator>,
+    pub session_id: nndesk_domain::SessionId,
+    pub allow_file_transfer: Arc<AtomicBool>,
+    pub peer_clip: Arc<IrohPeerTransport>,
+    pub webrtc_slot: WebRtcSessionSlot,
+    pub clip_enabled: Arc<AtomicBool>,
+    pub clip_gate: Option<Arc<crate::host_pumps::clip_bulk::ClipGate>>,
+    /// 出站剪贴板摘要去重代次：远端覆写本机剪贴板后必须作废旧摘要。
+    pub clipboard_outbound: nndesk_infrastructure::ClipboardOutboundGuard,
+    pub cancel_clip: CancellationToken,
+}
+
+/// 生成 250ms 被控端剪贴板变化轮询发送泵：
+/// 对支持 `FEAT_BIDIR_VIRTUAL_FILE_TREE` 的对端发送含文件夹目录树的 `ClipboardVirtualFilesOffer`，
+/// 对旧端自动回退为顶层普通文件 `RemoteFilesOffered`。
+pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_millis(250));
+        let mut last_polled_seq: Option<u64> = None;
+        // 出站去重绑定远端覆写代次：远端写入本机剪贴板后，本地重新复制回原内容必须重发。
+        let mut last_sent: Option<(u64, blake3::Hash)> = None;
+        let mut next_offer_id = 1_u64;
+        loop {
+            tokio::select! {
+                _ = args.cancel_clip.cancelled() => break,
+                _ = interval.tick() => {
+                    if !args.clip_enabled.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    if !args.orchestrator.owns_clipboard_sync(args.session_id) {
+                        continue;
+                    }
+                    let epoch = args.clip_gate.as_ref().and_then(|gate| gate.token());
+                    if args.clip_gate.is_some() && epoch.is_none() { continue; }
+                    let seq_before = args.clipboard.change_sequence();
+                    if seq_before.is_some() && seq_before == last_polled_seq {
+                        continue;
+                    }
+                    if let Some(ref sys_clip) = args.system_clipboard
+                        && args.allow_file_transfer.load(Ordering::Relaxed)
+                        && let Some(peer_ext) = args.orchestrator.peer_capabilities_ext(args.session_id)
+                    {
+                        if peer_ext.supports(nndesk_protocol::FEAT_BIDIR_VIRTUAL_FILE_TREE) {
+                            let sc = Arc::clone(sys_clip);
+                            let fg = Arc::clone(&args.file_guard);
+                            let sh = Arc::clone(&args.local_clip_shelf);
+                            let ext = peer_ext.clone();
+                            let gate = args.clip_gate.clone();
+                            let offer_epoch = epoch.clone();
+                            let maybe_msg = tokio::task::spawn_blocking(move || {
+                                let raw = sc.poll_changed_files().ok().flatten()?;
+                                if raw.is_empty() {
+                                    return None;
+                                }
+                                let offer = || {
+                                    let allowed = fg.replace_clipboard_offered_files(&raw);
+                                    if allowed.is_empty() { return None; }
+                                    sh.offer_paths(&allowed).to_control_message_for_peer(&ext, true)
+                                };
+                                if let (Some(gate), Some(token)) = (gate, offer_epoch) {
+                                    gate.with_epoch(&token, offer).flatten()
+                                } else { offer() }
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            if let Some(msg) = maybe_msg {
+                                if epoch.as_ref().is_some_and(|token| token.is_cancelled()) {
+                                    args.local_clip_shelf.clear_and_withdraw();
+                                    args.file_guard.clear_clipboard_offered_files();
+                                    continue;
+                                }
+                                if args
+                                    .webrtc_slot
+                                    .send_control_prefer_p2p(&args.peer_clip, &msg)
+                                    .await
+                                    .is_err()
+                                {
+                                    // 瞬时拥塞不得让剪贴板同步永久停摆，保留轮询等下一拍重试。
+                                    tracing::warn!("发送剪贴板文件供给失败，保留轮询等待下一拍重试");
+                                    continue;
+                                }
+                                last_polled_seq = seq_before;
+                                continue;
+                            }
+                        } else if peer_ext.supports(nndesk_protocol::FEAT_REMOTE_FILE_OFFER) {
+                            let sc = Arc::clone(sys_clip);
+                            let fg = Arc::clone(&args.file_guard);
+                            if let Ok(Some(files)) = tokio::task::spawn_blocking(move || {
+                                crate::host_net_diag::collect_offered_clipboard_files(&sc, Some(&fg))
+                            })
+                            .await
+                            {
+                                if epoch.as_ref().is_some_and(|token| token.is_cancelled()) { continue; }
+                                let offer_id = next_offer_id;
+                                next_offer_id = next_offer_id.saturating_add(1);
+                                if args
+                                    .webrtc_slot
+                                    .send_control_prefer_p2p(
+                                        &args.peer_clip,
+                                        &ControlMessage::RemoteFilesOffered { offer_id, files },
+                                    )
+                                    .await
+                                    .is_err()
+                                {
+                                    tracing::warn!("发送普通文件供给失败，保留轮询等待下一拍重试");
+                                    continue;
+                                }
+                                last_polled_seq = seq_before;
+                                continue;
+                            }
+                        }
+                    }
+                    match args.clipboard.read().await {
+                        Ok(Some(payload)) => {
+                            if epoch.as_ref().is_some_and(|token| token.is_cancelled()) { continue; }
+                            args.file_guard.clear_clipboard_offered_files();
+                            args.local_clip_shelf.clear_and_withdraw();
+                            let mut hasher = blake3::Hasher::new();
+                            match &payload {
+                                nndesk_application::ports::system::ClipboardPayload::Text(text) => {
+                                    hasher.update(b"T:");
+                                    hasher.update(text.as_bytes());
+                                }
+                                nndesk_application::ports::system::ClipboardPayload::ImagePng(
+                                    png,
+                                ) => {
+                                    hasher.update(b"I:");
+                                    hasher.update(png);
+                                }
+                            }
+                            let digest = Some(hasher.finalize());
+                            if !nndesk_infrastructure::clipboard_payload_fits_control_frame(&payload)
+                            {
+                                tracing::warn!(
+                                    bytes = nndesk_application::clipboard_payload_len(&payload),
+                                    "被控端剪贴板载荷超过单帧预算，本轮跳过同步"
+                                );
+                                last_polled_seq = seq_before;
+                                continue;
+                            }
+                            if digest.is_some_and(|digest| args.clipboard_outbound.is_duplicate(last_sent, digest)) {
+                                last_polled_seq = seq_before;
+                                continue;
+                            }
+                            if args.webrtc_slot
+                                .send_control_prefer_p2p(&args.peer_clip, &ControlMessage::ClipboardUpdate(payload))
+                                .await
+                                .is_err()
+                            {
+                                tracing::warn!("发送被控端剪贴板更新失败，保留轮询等待下一拍重试");
+                                continue;
+                            }
+                            if let Some(digest) = digest {
+                                last_sent = Some((args.clipboard_outbound.generation(), digest));
+                            }
+                            last_polled_seq = seq_before;
+                        }
+                        Ok(None) => {
+                            last_polled_seq = seq_before;
+                        }
+                        Err(_) => {
+                            debug!("读取被控端剪贴板失败，等待下一轮重试");
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// 生成 250ms 静止感知 ABR 自适应码率调节循环。
+///
+/// 设计约束：启动瞬间及每次码率决策落地后，同步调用 `IrohPeerTransport::set_video_target_bitrate_kbps`，
+/// 使传输层发送槽位按真实目标码率动态放宽大体积 4K IDR 传输预算，避免低码率链路下 IDR 被过早判定超时而重置。
+/// 将协议层 `DisplayDescriptor` 还原为注入器所需的 `DisplayInfo` 快照，供多会话同步输入边界。
+fn descriptors_to_display_infos(descriptors: &[DisplayDescriptor]) -> Vec<DisplayInfo> {
+    descriptors
+        .iter()
+        .map(|d| DisplayInfo {
+            id: d.id,
+            name: d.name.clone(),
+            model_name: d.model_name.clone(),
+            width: d.width,
+            height: d.height,
+            refresh_hz: d.refresh_hz,
+            x: d.x,
+            y: d.y,
+            is_primary: d.is_primary,
+            is_virtual: d.is_virtual,
+            scale_percent: d.scale_percent,
+            dpi_scale_percent: d.dpi_scale_percent,
+        })
+        .collect()
+}
+
+/// 桌面内嵌被控端 250ms ABR 循环与运行期拓扑漂移同步参数包。
+pub(crate) struct AbrLoopArgs {
+    pub peer_abr: Arc<IrohPeerTransport>,
+    pub webrtc_slot: WebRtcSessionSlot,
+    pub streams: super::SubordinateDisplayMap,
+    pub runner_abr: Arc<Mutex<Option<HostMediaRunner>>>,
+    pub abr: Arc<Mutex<AbrController>>,
+    pub cfg_abr: Arc<Mutex<EncoderConfig>>,
+    pub session_id: SessionId,
+    pub orchestrator: Arc<HostSessionOrchestrator>,
+    pub injector: Arc<Mutex<Box<dyn InputInjector>>>,
+    pub cancel_abr: CancellationToken,
+}
+
+/// 250ms 静止感知 ABR 调节循环与运行期采集分辨率漂移自愈同步：
+/// 保留漂移设备身份，避免旧帧阻塞拔屏后的输入恢复，拓扑消息发送失败独立重试。
+pub(crate) fn spawn_abr_loop_task(args: AbrLoopArgs) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let AbrLoopArgs {
+            peer_abr,
+            webrtc_slot,
+            streams,
+            runner_abr,
+            abr,
+            cfg_abr,
+            session_id,
+            orchestrator,
+            injector,
+            cancel_abr,
+        } = args;
+        let initial_kbps = cfg_abr
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .bitrate_kbps;
+        peer_abr.set_video_target_bitrate_kbps(initial_kbps);
+        let mut interval = tokio::time::interval(Duration::from_millis(250));
+        let mut last_abr_idr_at: Option<Instant> = None;
+        let mut sync_state = SessionTopologySyncState::for_startup();
+        let mut last_active_display = orchestrator.active_display_id(session_id);
+        let mut pending_display_switch: Option<u16> = None;
+        loop {
+            tokio::select! {
+                _ = cancel_abr.cancelled() => break,
+                _ = interval.tick() => {
+                    let is_keepalive = streams.all_idle();
+                    let (is_deferred_recovery, captured_dims) = runner_abr
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .map_or((false, None), |runner| {
+                            (
+                                runner.is_in_deferred_recovery(),
+                                runner.captured_display_dimensions(),
+                            )
+                        });
+                    let resync_requested = injector
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .take_topology_resync_requested();
+                    let (base_gen, cached_displays) = orchestrator.displays_with_generation();
+                    let drifted = captured_dims.and_then(|(cap_id, cap_w, cap_h)| {
+                        cached_displays
+                            .iter()
+                            .find(|d| d.id == cap_id)
+                            .filter(|d| is_display_resolution_drifted(d.width, d.height, cap_w, cap_h))
+                            .map(|display| (display, cap_w, cap_h))
+                    });
+                    let now = Instant::now();
+                    if sync_state.should_probe_drift(
+                        now,
+                        Duration::from_secs(1),
+                        resync_requested,
+                        drifted.is_some(),
+                    ) {
+                        sync_state.mark_probed(now);
+                        // 与显示控制共用注入的枚举依赖，避免验收场景下的漂移探测把模拟拓扑覆写回真实桌面。
+                        let injected = orchestrator.display_enumerator();
+                        let refreshed = tokio::task::spawn_blocking(move || match injected {
+                            Some(enumerate) => enumerate(),
+                            None => CaptureFactory::enumerate_displays().unwrap_or_default(),
+                        })
+                        .await
+                        .unwrap_or_default();
+                        let descriptors = SessionTopologySyncState::probe_descriptors(&refreshed);
+                        if !cancel_abr.is_cancelled() && drifted.is_none_or(|(previous, cap_w, cap_h)| {
+                            sync_state.accepts_drift_probe(previous, &descriptors, |display| {
+                                !is_display_resolution_drifted(display.width, display.height, cap_w, cap_h)
+                            })
+                        }) {
+                            let _ = sync_state.commit_probe(
+                                &orchestrator,
+                                session_id,
+                                base_gen,
+                                descriptors,
+                            );
+                        }
+                    }
+                    if let Some((cur_gen, need_inj_sync, descriptors)) =
+                        sync_state.pending_delivery(&orchestrator, session_id)
+                    {
+                        if need_inj_sync {
+                            let mut guard = injector.lock().unwrap_or_else(|p| p.into_inner());
+                            if !cancel_abr.is_cancelled() && orchestrator.session_has_topology(session_id, cur_gen) {
+                                guard.update_displays(descriptors_to_display_infos(&descriptors));
+                                sync_state.mark_injector_synced(cur_gen);
+                            }
+                        }
+                        if !cancel_abr.is_cancelled() && orchestrator.session_has_topology(session_id, cur_gen) && webrtc_slot
+                            .send_control_prefer_p2p(
+                                &peer_abr,
+                                &ControlMessage::DisplayTopology(descriptors),
+                            )
+                            .await
+                            .is_ok()
+                        {
+                            sync_state.mark_delivered(cur_gen);
+                        }
+                    }
+                    // 拓扑提交或 PnP 重启可能重排活跃屏编号：立即通知媒体线程切屏并请求 IDR，
+                    // 避免继续采集旧编号或错位显示器；命令通道繁忙时保留待发目标下轮重试。
+                    let current_active = orchestrator.active_display_id(session_id);
+                    if current_active != last_active_display {
+                        last_active_display = current_active;
+                        if let Some(new_active) = current_active {
+                            pending_display_switch = Some(new_active);
+                        }
+                    }
+                    if let Some(target_display) = pending_display_switch {
+                        let runner_guard = runner_abr
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        if let Some(runner) = runner_guard.as_ref() {
+                            match runner.switch_display(target_display) {
+                                Ok(()) => {
+                                    runner.request_idr();
+                                    pending_display_switch = None;
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        session_id = %session_id,
+                                        display_id = target_display,
+                                        "被控端活跃屏重排后下发切屏失败，下轮重试：{err}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    if is_deferred_recovery {
+                        // 锁屏/息屏延迟恢复期没有真实采集帧，暂停 ABR 采样避免把过渡态零吞吐误判为拥塞降码率。
+                        streams.rebalance();
+                        continue;
+                    }
+                    let (sample, activity) = webrtc_slot.sample_abr_inputs(&peer_abr, is_keepalive);
+                    let decision = {
+                        let mut guard = abr.lock().unwrap_or_else(|p| p.into_inner());
+                        guard.observe_with_activity(&sample, activity)
+                    };
+                    let maybe_new_cfg = {
+                        let mut cfg = cfg_abr.lock().unwrap_or_else(|p| p.into_inner());
+                        let diff = cfg.bitrate_kbps.abs_diff(decision.recommended_bitrate_kbps);
+                        let min_diff = (cfg.bitrate_kbps / 12).clamp(250, 1_500);
+                        if decision.recommended_bitrate_kbps < cfg.bitrate_kbps || diff >= min_diff || cfg.target_fps != decision.recommended_fps {
+                            cfg.bitrate_kbps = decision.recommended_bitrate_kbps;
+                            cfg.target_fps = decision.recommended_fps;
+                            Some(cfg.clone())
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(ref new_cfg) = maybe_new_cfg {
+                        peer_abr.set_video_target_bitrate_kbps(new_cfg.bitrate_kbps);
+                    }
+                    let trigger_idr = decision.should_request_idr
+                        && last_abr_idr_at.is_none_or(|prev| {
+                            prev.elapsed() >= Duration::from_millis(1_500)
+                        });
+                    streams.rebalance();
+                    if trigger_idr {
+                        last_abr_idr_at = Some(Instant::now());
+                        streams.request_idr_all();
+                        if let Some(runner) = runner_abr.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+                            runner.request_idr();
+                        }
+                    }
+                }
+            }
+        }
+    })
+}

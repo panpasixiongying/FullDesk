@@ -1,0 +1,428 @@
+//! Windows 纯显存（VRAM）零拷贝与跨 GPU LUID 自适应被控端媒体管线运行器：
+//! 串联 `DxgiScreenCapturer::capture_gpu_frame` → GPU 色彩转换 → `MfHardwareEncoder` / `NvencNativeEncoder`，
+//! 支持动转静 30fps QP 收敛、1~2fps `STILL_KEEPALIVE` 保活、首帧 `WAIT_TIMEOUT` 初始快照 0ms IDR 保底，
+//! 以及下游发送通道拥塞时的可选编码背压抑制钩子（保持 0ms 光标增量与最新静帧缓存不落后）。
+//!
+//! @author kongweiguang
+
+#[path = "win_vram_host_state.rs"]
+mod state;
+
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use crossbeam_channel::{Receiver, Sender, bounded};
+use nndesk_application::{
+    AppError,
+    ports::media::{CursorInfo, EncodedFrame, ScreenCapturer},
+};
+use tokio::sync::watch;
+use tracing::{error, warn};
+
+use crate::{
+    capture::{win_dxgi::DxgiScreenCapturer, win_dxgi_gpu::GpuCaptureOutcome},
+    codec::{
+        win_mf_enc::MfHardwareEncoder, win_mf_enc_vram::VramEncoderBackend,
+        win_nvenc_native::NvencNativeEncoder,
+    },
+    frame_pool::FrameBufferPool,
+    input::CursorStateTracker,
+    pipeline::{
+        HighResTimerGuard, elevate_current_thread_priority,
+        host_runner::{
+            HostLoopContext, HostMediaConfig, HostMediaRunner, HostPipelineCommand,
+            is_degradable_dxgi_capture_failure, run_host_loop, sleep_for_frame_pacing,
+            target_frame_interval, track_captured_dimensions,
+        },
+        still_keepalive::{
+            DirtyRatioWindow, SharedHostCounters, StillPacingTracker, compute_dirty_area_ratio,
+            should_skip_motion_frame_for_backpressure,
+        },
+    },
+};
+use state::{StillFrameCache, VramLoopState};
+
+impl HostMediaRunner {
+    /// 启动基于 Media Foundation 硬件 MFT 的 Windows 纯显存（VRAM）零拷贝采集 + 硬编管线运行器。
+    pub fn spawn_vram_zero_copy(
+        encoder: MfHardwareEncoder,
+        config: HostMediaConfig,
+        fallback_pool: FrameBufferPool,
+    ) -> Result<Self, AppError> {
+        spawn_vram_runner(
+            VramEncoderBackend::Mf(Box::new(encoder)),
+            config,
+            fallback_pool,
+        )
+    }
+
+    /// 启动基于原生 NVIDIA NVENC DirectX 11 的纯显存（VRAM）零拷贝采集 + 硬编管线运行器。
+    pub fn spawn_native_nvenc_zero_copy(
+        encoder: NvencNativeEncoder,
+        config: HostMediaConfig,
+        fallback_pool: FrameBufferPool,
+    ) -> Result<Self, AppError> {
+        spawn_vram_runner(
+            VramEncoderBackend::NativeNvenc(Box::new(encoder)),
+            config,
+            fallback_pool,
+        )
+    }
+}
+
+/// 统一启动 MF 或原生 NVENC 显存零拷贝被控端采集与编码工作线程并等待 DXGI 初始化就绪。
+fn spawn_vram_runner(
+    encoder: VramEncoderBackend,
+    config: HostMediaConfig,
+    fallback_pool: FrameBufferPool,
+) -> Result<HostMediaRunner, AppError> {
+    let (cmd_tx, cmd_rx) = bounded::<HostPipelineCommand>(32);
+    let (encoded_tx, encoded_rx) = bounded::<EncodedFrame>(config.encoded_queue_depth.max(1));
+    let (cursor_tx, cursor_rx) = bounded::<CursorInfo>(config.cursor_queue_depth.max(1));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let pending_idr = Arc::new(AtomicBool::new(false));
+    let counters = Arc::new(SharedHostCounters::new(config.initial_frame_seq));
+    counters.set_target_fps(config.target_fps);
+    let capture_backend_label = Arc::new(Mutex::new(Some("DXGI")));
+    let capture_backend_label_for_thread = Arc::clone(&capture_backend_label);
+    let (fatal_exit_tx, fatal_exit_rx) = watch::channel(None::<String>);
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), AppError>>(1);
+    let stop_for_thread = Arc::clone(&stop_flag);
+    let pending_idr_for_thread = Arc::clone(&pending_idr);
+    let counters_for_thread = Arc::clone(&counters);
+
+    let join_handle = thread::Builder::new()
+        .name("nndesk-host-vram".to_owned())
+        .spawn(move || {
+            let _com_scope = crate::codec::win_mf_common::MediaThreadComScope;
+            let encoder = encoder;
+            let _timer_guard = HighResTimerGuard::acquire();
+            elevate_current_thread_priority();
+            let shared_dev = encoder.d3d11_device().cloned();
+            let capturer = match DxgiScreenCapturer::new_with_device(
+                Some(config.initial_display_id),
+                fallback_pool,
+                shared_dev,
+            ) {
+                Ok(cap) => {
+                    let _ = ready_tx.send(Ok(()));
+                    cap
+                }
+                Err(err) => {
+                    let _ = ready_tx.send(Err(err));
+                    return;
+                }
+            };
+            run_vram_host_loop(VramHostLoopContext {
+                capturer,
+                encoder,
+                config,
+                cmd_rx,
+                encoded_tx,
+                cursor_tx,
+                stop_flag: stop_for_thread,
+                pending_idr: pending_idr_for_thread,
+                counters: counters_for_thread,
+                capture_backend_label: capture_backend_label_for_thread,
+                fatal_exit: fatal_exit_tx,
+            });
+        })
+        .map_err(|err| AppError::Media(format!("启动 VRAM 零拷贝被控端线程失败：{err}")))?;
+
+    let init = ready_rx
+        .recv()
+        .map_err(|_| AppError::Media("VRAM 零拷贝采集线程在初始化前意外退出".to_owned()))
+        .and_then(|r| r);
+    if let Err(err) = init {
+        let _ = join_handle.join();
+        return Err(err);
+    }
+    Ok(HostMediaRunner::from_parts(
+        crate::pipeline::host_runner::HostRunnerParts {
+            cmd_tx,
+            encoded_rx,
+            cursor_rx,
+            stop_flag,
+            pending_idr,
+            counters,
+            capture_backend_label,
+            fatal_exit_rx,
+            join_handle,
+        },
+    ))
+}
+
+struct VramHostLoopContext {
+    capturer: DxgiScreenCapturer,
+    encoder: VramEncoderBackend,
+    config: HostMediaConfig,
+    cmd_rx: Receiver<HostPipelineCommand>,
+    encoded_tx: Sender<EncodedFrame>,
+    cursor_tx: Sender<CursorInfo>,
+    stop_flag: Arc<AtomicBool>,
+    pending_idr: Arc<AtomicBool>,
+    counters: Arc<SharedHostCounters>,
+    capture_backend_label: Arc<Mutex<Option<&'static str>>>,
+    fatal_exit: watch::Sender<Option<String>>,
+}
+
+/// VRAM 采集遇到可降级 DXGI/D3D11 失败时透明重建为 CPU GDI 采集，不终止会话；
+/// 仅当错误不可降级或 GDI 不可用时才写入面向用户的致命退出原因，原始错误只进入 tracing。
+fn try_degrade_vram_capture_failure<T>(
+    err: &AppError,
+    display_id: u16,
+    capture_backend_label: &Mutex<Option<&'static str>>,
+    fatal_exit: &watch::Sender<Option<String>>,
+    build_gdi: impl FnOnce(u16) -> Result<T, AppError>,
+) -> Option<T> {
+    if !is_degradable_dxgi_capture_failure(err) {
+        error!(display_id, error = %err, "VRAM 零拷贝采集发生不可降级错误，终止媒体线程");
+        let _ = fatal_exit.send(Some(
+            "被控端显存采集发生不可恢复错误，无法继续共享画面，请重新连接；若问题持续，请检查显卡驱动状态"
+                .to_owned(),
+        ));
+        return None;
+    }
+    match build_gdi(display_id) {
+        Ok(capturer) => {
+            *capture_backend_label
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some("GDI");
+            warn!(
+                display_id,
+                error = %err,
+                "VRAM 零拷贝 DXGI 采集失败，已透明降级为 CPU GDI 采集并保持会话在线"
+            );
+            Some(capturer)
+        }
+        Err(gdi_err) => {
+            error!(
+                display_id,
+                error = %err,
+                fallback_error = %gdi_err,
+                "VRAM 零拷贝采集降级 GDI 失败，终止媒体线程"
+            );
+            let _ = fatal_exit.send(Some(
+                "被控端显存采集发生不可恢复错误，无法继续共享画面，请重新连接；若问题持续，请检查显卡驱动状态"
+                    .to_owned(),
+            ));
+            None
+        }
+    }
+}
+
+/// Windows VRAM 零拷贝被控端主循环：串接 4 槽环形纹理采集、背压抑制、静帧保活、真实脏区 4:4:4 自适应与硬编输出。
+fn run_vram_host_loop(ctx: VramHostLoopContext) {
+    let uu_media_guard = ctx.config.uu_engine.effective_media_enterprise_guard();
+    let initial_encoder_cfg = ctx.config.initial_encoder_config.clone();
+    let initial_chroma = initial_encoder_cfg
+        .as_ref()
+        .map(|cfg| cfg.chroma)
+        .unwrap_or(nndesk_domain::ChromaSubsampling::Yuv420);
+    let allow_444 = ctx.encoder.supports_yuv444()
+        && (ctx.config.peer_supports_444
+            || initial_encoder_cfg
+                .as_ref()
+                .is_some_and(|cfg| cfg.chroma == nndesk_domain::ChromaSubsampling::Yuv444));
+    let mut encoder = ctx.encoder;
+    if ctx.config.full_range_color {
+        encoder.set_full_range_color(true);
+    }
+    if ctx.config.office_quality_priority {
+        encoder.set_office_quality_priority(true);
+    }
+    let mut state = VramLoopState {
+        capturer: ctx.capturer,
+        encoder,
+        encoded_tx: ctx.encoded_tx,
+        counters: ctx.counters,
+        frame_seq: ctx.config.initial_frame_seq.max(1),
+        encoded_scratch: Vec::with_capacity(256 * 1024),
+        cursor_tracker: CursorStateTracker::new(),
+        frame_interval: target_frame_interval(ctx.config.target_fps),
+        captured_dimensions: None,
+        last_pipeline_shape: None,
+        still_cache: None,
+        still_pacing: StillPacingTracker::new(ctx.config.keepalive_interval, Instant::now()),
+        pending_idr_reencode: false,
+        idr_reencode_non_keyframe_attempts: 0,
+        consecutive_encode_errors: 0,
+        backpressure_skipped_frames: 0,
+        has_unencoded_still_update: false,
+        last_dispatched_at: Instant::now(),
+        chroma_arbiter: nndesk_uu_engine::chroma_adaptive::AdaptiveChromaArbiter::new(
+            uu_media_guard,
+            initial_chroma,
+            6,
+        ),
+        started_at: Instant::now(),
+        last_chroma_eval_sec: 0,
+        dirty_window: DirtyRatioWindow::default(),
+        last_encode_ms: 0.0,
+        encoder_cfg: initial_encoder_cfg,
+        uu_engine: ctx.config.uu_engine.clone(),
+        allow_444,
+    };
+    // 新会话首帧必须为 IDR，确保即使首个外部 RequestIdr 丢失或首帧静止也立即出画。
+    state.arm_idr_reencode();
+
+    while !ctx.stop_flag.load(Ordering::Acquire) {
+        if state.drain_commands(&ctx.cmd_rx) {
+            break;
+        }
+        if ctx.pending_idr.swap(false, Ordering::AcqRel) {
+            state.arm_idr_reencode();
+        }
+        let tick_start = Instant::now();
+        let backpressured = ctx.config.is_backpressured();
+        match state
+            .capturer
+            .capture_gpu_frame(ctx.config.capture_timeout_ms)
+        {
+            Ok(GpuCaptureOutcome::Unchanged) => {
+                state.counters.record_capture_healthy();
+                state
+                    .counters
+                    .unchanged_polls
+                    .fetch_add(1, Ordering::Relaxed);
+                let pending_cursor = state.capturer.take_pending_cursor();
+                state.emit_cursor(pending_cursor, &ctx.cursor_tx);
+                if state.handle_unchanged_tick(&ctx.cursor_tx, backpressured) {
+                    break;
+                }
+                state.maybe_evaluate_chroma(ctx.config.target_fps as f32, backpressured);
+            }
+            Ok(GpuCaptureOutcome::AccessLost) => {
+                state.counters.record_capture_access_lost();
+                state.captured_dimensions = None;
+                state.counters.clear_captured_dimensions();
+                state.clear_still_cache();
+                state.arm_idr_reencode();
+                thread::sleep(Duration::from_millis(20));
+            }
+            Ok(GpuCaptureOutcome::Frame(frame)) => {
+                state.counters.record_capture_healthy();
+                state
+                    .counters
+                    .set_captured_dimensions(frame.display_id, frame.width, frame.height);
+                if track_captured_dimensions(
+                    &mut state.captured_dimensions,
+                    &mut state.last_pipeline_shape,
+                    frame.width,
+                    frame.height,
+                ) {
+                    state.clear_still_cache();
+                    state.arm_idr_reencode();
+                }
+                state.emit_cursor(frame.cursor.clone(), &ctx.cursor_tx);
+
+                // 下游发送/解码背压激活且已有首帧（非急需 IDR 恢复）时：按有界连跳上限（最多连跳 2 帧且 <= 65ms）
+                // 仅刷新最新静帧缓存以平滑降帧，超过上界即放行一帧探针，杜绝 100% 停发导致 `FrameAck` 反馈环路自锁死。
+                if should_skip_motion_frame_for_backpressure(
+                    backpressured,
+                    state.pending_idr_reencode,
+                    state.still_cache.is_some(),
+                    state.backpressure_skipped_frames,
+                    state.last_dispatched_at.elapsed(),
+                ) {
+                    state.backpressure_skipped_frames =
+                        state.backpressure_skipped_frames.saturating_add(1);
+                    state.has_unencoded_still_update = true;
+                    state.still_cache = Some(StillFrameCache {
+                        texture: frame.texture,
+                        display_id: frame.display_id,
+                    });
+                    state.still_pacing.on_motion_frame(Instant::now());
+                    sleep_for_frame_pacing(
+                        tick_start,
+                        state.frame_interval,
+                        &ctx.stop_flag,
+                        &ctx.cmd_rx,
+                    );
+                    continue;
+                }
+
+                let dirty_ratio = compute_dirty_area_ratio(
+                    &frame.dirty_rects,
+                    frame.width,
+                    frame.height,
+                    0.35,
+                );
+                state.dirty_window.record_motion(dirty_ratio);
+                let ts = state
+                    .still_pacing
+                    .next_monotonic_timestamp_us(frame.capture_timestamp_us);
+                state.encoder.set_still_refinement_hint(false);
+                state.counters.in_keepalive.store(false, Ordering::Release);
+                let (disconnected, device_changed) =
+                    state.encode_and_dispatch(&frame.texture, frame.display_id, ts, false);
+                state.backpressure_skipped_frames = 0;
+                state.has_unencoded_still_update = false;
+                state.last_dispatched_at = Instant::now();
+                if device_changed {
+                    state.clear_still_cache();
+                } else {
+                    state.still_cache = Some(StillFrameCache {
+                        texture: frame.texture,
+                        display_id: frame.display_id,
+                    });
+                    state.still_pacing.on_motion_frame(Instant::now());
+                }
+                if disconnected {
+                    break;
+                }
+                state.maybe_evaluate_chroma(ctx.config.target_fps as f32, backpressured);
+                sleep_for_frame_pacing(
+                    tick_start,
+                    state.frame_interval,
+                    &ctx.stop_flag,
+                    &ctx.cmd_rx,
+                );
+            }
+            Err(err) => {
+                state.clear_still_cache();
+                let display_id = state.capturer.selected_display_info().id;
+                let pool = FrameBufferPool::new(4, crate::frame_pool::DEFAULT_FRAME_POOL_MAX_BYTES);
+                let gdi = try_degrade_vram_capture_failure(
+                    &err,
+                    display_id,
+                    &ctx.capture_backend_label,
+                    &ctx.fatal_exit,
+                    |id| crate::capture::win_gdi::WinGdiScreenCapturer::new(Some(id), pool.clone()),
+                );
+                let Some(gdi) = gdi else {
+                    break;
+                };
+                let mut fallback_config = ctx.config;
+                fallback_config.initial_display_id = display_id;
+                fallback_config.initial_frame_seq = state.frame_seq.max(1);
+                let fallback_ctx = HostLoopContext {
+                    capturer: Box::new(gdi),
+                    encoder: Box::new(state.encoder),
+                    config: fallback_config,
+                    recycle_pool: Some(pool),
+                    cmd_rx: ctx.cmd_rx,
+                    encoded_tx: state.encoded_tx,
+                    cursor_tx: ctx.cursor_tx,
+                    stop_flag: ctx.stop_flag,
+                    pending_idr: ctx.pending_idr,
+                    counters: state.counters,
+                    capture_backend_label: ctx.capture_backend_label,
+                    fatal_exit: ctx.fatal_exit,
+                };
+                run_host_loop(fallback_ctx);
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+#[path = "../../tests/suites/vram_host_fallback.rs"]
+mod vram_host_fallback_tests;

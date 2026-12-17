@@ -1,0 +1,22 @@
+[package]
+name = "nndesk-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "FullDesk-mcp"
+path = "src/main.rs"
+
+[dependencies]
+chrono.workspace = true
+nndesk-domain.workspace = true
+nndesk-uu-engine.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+uuid.workspace = true

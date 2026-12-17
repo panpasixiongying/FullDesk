@@ -1,0 +1,338 @@
+//! 主控端热流重协商、解码器平滑重建与被控端切入高权限系统服务后的自动有界重连辅助模块（`viewer_pumps_control` 子模块）。
+//!
+//! @author kongweiguang
+
+use std::{
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
+
+use nndesk_application::{AppError, IdrReason, ShutdownDeadline, StreamNegotiation};
+use nndesk_domain::{SessionGeneration, SessionPhase};
+use nndesk_media::{
+    DEFAULT_FRAME_POOL_MAX_BYTES, DecoderFactory, FrameBufferPool, ViewerMediaRunner,
+};
+use tracing::{info, warn};
+
+use super::ViewerControlRxArgs;
+use crate::{
+    viewer_pumps::{VIEWER_DECODE_QUEUE_DEPTH, telemetry::bind_decoder_idr_callback},
+    viewer_session::LiveViewerSession,
+};
+
+/// 后台服务托管自动重连单飞 RAII 守卫，确保退出或取消时必然归零。
+struct AutoReconnectFlightGuard(Arc<LiveViewerSession>);
+
+impl Drop for AutoReconnectFlightGuard {
+    /// 退出自动重连循环时释放单飞守卫并清除过渡重连态。
+    fn drop(&mut self) {
+        self.0
+            .auto_reconnect_in_flight
+            .store(false, Ordering::Release);
+        self.0
+            .service_takeover_reconnecting
+            .store(false, Ordering::Release);
+    }
+}
+
+/// 被控端切换至高权限 `NNDeskHostService` 托管期间的主控端自动重连退避序列（累计退避 ~19.4s，
+/// 覆盖 Windows SCM 启动服务、身份移交 Worker 重启与中继重连窗口，彻底消除 10.4s 过短导致的误报超时）。
+pub const SERVICE_TAKEOVER_RETRY_DELAYS_MS: [u64; 9] =
+    [400, 1000, 1500, 2000, 2500, 3000, 3000, 3000, 3000];
+
+/// 被控端回发 `HostServiceTakeover` 并主动退出旧宿主交接身份期间，
+/// 在独立后台任务中以单飞守卫和递增退避执行无破坏自动重连（保留最后一帧 + 顶缘重连条，绝不闪现大红框失败卡）。
+///
+/// 设计原因、约束与取舍：
+/// - 通过 `auto_reconnect_in_flight` 防止重复启动多个并发重连协程；
+/// - 若用户已关闭窗口（`closed_by_user`）或连接已处于活跃/手动建链中（`Streaming | ConnectingTransport | Authenticating | NegotiatingStream`），立即退让绝不强拆正常会话；
+/// - 若遇 `AppError::AuthFailed` 或 9 轮退避（累计 ~19.4s）全部失败，才显式落回 `remote_failure` 并通知界面展示可操作重试。
+pub(in crate::viewer_pumps) fn spawn_service_takeover_auto_reconnect(
+    session: Arc<LiveViewerSession>,
+    failed_generation: SessionGeneration,
+) {
+    if session
+        .auto_reconnect_in_flight
+        .swap(true, Ordering::AcqRel)
+    {
+        return;
+    }
+    tokio::spawn(async move {
+        let _guard = AutoReconnectFlightGuard(Arc::clone(&session));
+        let mut last_err: Option<String> = None;
+
+        for delay_ms in SERVICE_TAKEOVER_RETRY_DELAYS_MS {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            if session.closed_by_user.load(Ordering::Acquire) {
+                return;
+            }
+            let raw_phase = session.orchestrator.snapshot().phase;
+            if matches!(
+                raw_phase,
+                SessionPhase::Streaming
+                    | SessionPhase::ConnectingTransport
+                    | SessionPhase::Authenticating
+                    | SessionPhase::NegotiatingStream
+            ) {
+                return;
+            }
+
+            let deadline = ShutdownDeadline::from_timeout(Duration::from_secs(6));
+            match session
+                .reconnect_and_restart("被控端切换至高权限系统服务托管自动重连", deadline)
+                .await
+            {
+                Ok(_) => {
+                    info!("被控端切入高权限系统服务托管后主控端自动重连成功");
+                    session
+                        .service_takeover_reconnecting
+                        .store(false, Ordering::Release);
+                    session.notify_all_session_windows();
+                    return;
+                }
+                Err(AppError::AuthFailed(err)) => {
+                    warn!("被控端切入系统服务后自动重连需重新鉴权：{err}");
+                    last_err = Some(format!(
+                        "被控端已切入高权限系统服务，请重新验证后重连：{err}"
+                    ));
+                    break;
+                }
+                Err(err) => {
+                    if session.closed_by_user.load(Ordering::Acquire) {
+                        return;
+                    }
+                    last_err = Some(err.to_string());
+                    // 单轮重试失败期间继续保持非破坏 `Reconnecting` 态等待下一轮退避。
+                    session
+                        .service_takeover_reconnecting
+                        .store(true, Ordering::Release);
+                    session.notify_all_session_windows();
+                }
+            }
+        }
+
+        if !session.closed_by_user.load(Ordering::Acquire)
+            && session.orchestrator.snapshot().phase == SessionPhase::Closed
+        {
+            session
+                .service_takeover_reconnecting
+                .store(false, Ordering::Release);
+            let final_gen = session
+                .orchestrator
+                .snapshot()
+                .generation
+                .max(failed_generation);
+            let reason = last_err.unwrap_or_else(|| {
+                "被控端切换高权限系统服务后自动重连超时，请点击重连重试".to_owned()
+            });
+            *session
+                .remote_failure
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some((final_gen, reason));
+            session.notify_all_session_windows();
+        }
+    });
+}
+
+/// 处理远端下发的最新 `NegotiateStream`：同步权威协商参数并唤醒窗口，若编码标准变化则平滑重建主/副屏解码线程。
+pub(super) async fn handle_hot_stream_renegotiation(
+    args: &ViewerControlRxArgs,
+    next_neg: StreamNegotiation,
+) {
+    let prev_codec = {
+        let mut guard = args
+            .active_negotiated
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let prev = guard.selected_codec;
+        *guard = next_neg.clone();
+        prev
+    };
+    args.session.audio_enabled.store(
+        next_neg.audio_enabled && args.session.enable_audio_playback,
+        Ordering::Relaxed,
+    );
+    if next_neg.width > 0 && next_neg.height > 0 {
+        args.session
+            .actual_width
+            .store(next_neg.width, Ordering::Relaxed);
+        args.session
+            .actual_height
+            .store(next_neg.height, Ordering::Relaxed);
+    }
+    let requested_profile = args.session.peek_optimistic_profile();
+    let sid_str = args.session.session_id().to_string();
+    let snap_before = args.session.snapshot();
+    let link_ctx = format!(
+        "{:?}/{:?}/{}fps/rtt={}ms/link={:?}",
+        snap_before.telemetry.path_kind,
+        next_neg.selected_codec,
+        next_neg.target_fps,
+        snap_before.telemetry.rtt_ms,
+        args.session.uu_engine_config().effective_link_mode()
+    );
+    if let Some(req) = requested_profile {
+        let mut fallback_reasons: Vec<String> = Vec::new();
+        if req.preferred_codec != next_neg.selected_codec {
+            let extra = if req.preferred_codec == nndesk_domain::VideoCodecKind::Av1 {
+                "（AV1 需要双端 GPU 硬编/硬解或系统 AV1 扩展，内置软编仅支持 H.264）"
+            } else {
+                "（主控端或被控端当前不支持目标硬件编解码）"
+            };
+            fallback_reasons.push(format!(
+                "编码 {:?} 回退为 {:?}{extra}",
+                req.preferred_codec, next_neg.selected_codec
+            ));
+        }
+        if req.chroma != next_neg.chroma {
+            fallback_reasons.push(format!(
+                "色度 {:?} 回退为 {:?}",
+                req.chroma, next_neg.chroma
+            ));
+        }
+        if req.color_depth != next_neg.color_depth {
+            fallback_reasons.push(format!(
+                "色深 {:?} 回退为 {:?}",
+                req.color_depth, next_neg.color_depth
+            ));
+        }
+        let req_desc = format!(
+            "codec={:?} chroma={:?} depth={:?} fps={} max_kbps={}",
+            req.preferred_codec,
+            req.chroma,
+            req.color_depth,
+            req.target_fps,
+            req.max_bitrate_kbps
+        );
+        let applied_desc = format!(
+            "codec={:?} chroma={:?} depth={:?} fps={} init_kbps={}",
+            next_neg.selected_codec,
+            next_neg.chroma,
+            next_neg.color_depth,
+            next_neg.target_fps,
+            next_neg.initial_bitrate_kbps
+        );
+        if fallback_reasons.is_empty() {
+            nndesk_infrastructure::record_action_trace(nndesk_infrastructure::ActionTraceInput {
+                session_id: Some(sid_str),
+                category: "codec",
+                action: "negotiate_profile",
+                requested: req_desc,
+                applied: applied_desc,
+                status: nndesk_infrastructure::ActionTraceStatus::Applied,
+                reason: None,
+                link_context: Some(link_ctx),
+            });
+        } else {
+            let joined = fallback_reasons.join("；");
+            nndesk_infrastructure::record_action_trace(nndesk_infrastructure::ActionTraceInput {
+                session_id: Some(sid_str),
+                category: "codec",
+                action: "negotiate_profile",
+                requested: req_desc,
+                applied: applied_desc,
+                status: nndesk_infrastructure::ActionTraceStatus::Fallback,
+                reason: Some(joined.clone()),
+                link_context: Some(link_ctx),
+            });
+            args.session
+                .push_stream_notice(format!("切换未完全命中：{joined}"));
+        }
+    }
+    args.session.sync_profile_from_negotiated(&next_neg);
+    let _ = args
+        .session
+        .orchestrator
+        .update_negotiated(args.generation, next_neg.clone());
+    args.session.notify_all_session_windows();
+
+    let prefer_hw = args.session.prefer_hardware_decoder();
+    let hw_pref_changed = prefer_hw != args.hw_decoder.load(Ordering::Relaxed);
+    if next_neg.selected_codec == prev_codec && !hw_pref_changed {
+        return;
+    }
+
+    drain_and_stop_secondary_decoders(args).await;
+    rebuild_viewer_decoder(args, next_neg.selected_codec, prefer_hw).await;
+    info!(
+        from = ?prev_codec,
+        to = ?next_neg.selected_codec,
+        is_hw = args.hw_decoder.load(Ordering::Relaxed),
+        "主控端已随热协商平滑重建解码器"
+    );
+}
+
+/// 编码标准或软硬解偏好切换时清空全部从属副屏解码器，使其在收到新编码首帧时按最新参数懒重建。
+pub(super) async fn drain_and_stop_secondary_decoders(args: &ViewerControlRxArgs) {
+    let stale_secondaries: Vec<ViewerMediaRunner> = args
+        .secondary_decoders
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .drain()
+        .map(|(_, r)| r)
+        .collect();
+    for mut runner in stale_secondaries {
+        let stop_deadline = ShutdownDeadline::from_timeout(Duration::from_secs(2));
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = runner.shutdown(stop_deadline);
+        })
+        .await;
+    }
+}
+
+/// 在专用阻塞线程中平滑重建主控端主解码运行器，重置参考链守卫并主动请求 IDR。
+pub(super) async fn rebuild_viewer_decoder(
+    args: &ViewerControlRxArgs,
+    codec: nndesk_domain::VideoCodecKind,
+    prefer_hw: bool,
+) {
+    let old_runner = args
+        .runner_arc
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take();
+    if let Some(mut runner) = old_runner {
+        let stop_deadline = ShutdownDeadline::from_timeout(Duration::from_secs(2));
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = runner.shutdown(stop_deadline);
+        })
+        .await;
+    }
+    if args.cancel.is_cancelled() {
+        return;
+    }
+
+    let rebuilt = tokio::task::spawn_blocking(move || {
+        let (backend, decoder) = DecoderFactory::create(codec, prefer_hw)?;
+        let pool = FrameBufferPool::new(4, DEFAULT_FRAME_POOL_MAX_BYTES);
+        let runner = ViewerMediaRunner::spawn(decoder, VIEWER_DECODE_QUEUE_DEPTH, Some(pool))?;
+        Ok::<_, AppError>((backend.is_hardware(), runner))
+    })
+    .await;
+
+    match rebuilt {
+        Ok(Ok((is_hw, mut new_runner))) => {
+            if args.cancel.is_cancelled() {
+                let stop_deadline = ShutdownDeadline::from_timeout(Duration::from_secs(2));
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = new_runner.shutdown(stop_deadline);
+                })
+                .await;
+                return;
+            }
+            let new_slot = new_runner.latest_frame_slot();
+            bind_decoder_idr_callback(&new_runner, &args.idr_dispatcher, None);
+            args.session.bind_latest_slot(new_slot);
+            *args.runner_arc.lock().unwrap_or_else(|p| p.into_inner()) = Some(new_runner);
+            args.hw_decoder.store(is_hw, Ordering::Relaxed);
+            args.reset_recovery_gate.store(true, Ordering::Release);
+            args.idr_dispatcher.request(None, IdrReason::DecoderReset);
+            for did in args.session.detached_display_ids() {
+                args.idr_dispatcher
+                    .request(Some(did), IdrReason::DecoderReset);
+            }
+        }
+        Ok(Err(err)) => warn!(?codec, "主控端热重建解码器失败：{err}"),
+        Err(err) => warn!(?codec, "主控端热重建解码器任务异常：{err}"),
+    }
+}

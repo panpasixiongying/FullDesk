@@ -1,0 +1,44 @@
+# FullDesk Server 一键容器化部署与升级（Sub2API 同款：docker compose pull && docker compose up -d）
+services:
+  fulldesk-server:
+    image: ghcr.io/panpasixiongying/fulldesk-server:latest
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: fulldesk-server
+    restart: unless-stopped
+    ports:
+      - "21116:21116/tcp"   # HTTP/JSON API + Web/PWA 主控端 (/web/)
+      - "3340:3340/tcp"     # 内置 Iroh 加密中继
+      - "7842:7842/udp"     # QUIC 地址发现 (QAD)
+      - "3478:3478/udp"     # 双端口 STUN 主端口
+      - "3479:3479/udp"     # 双端口 STUN 辅端口（NAT 拓扑检测）
+      - "21121:21121/udp"   # FF 数据面 QoS 探测口 1
+      - "21122:21122/udp"   # FF 数据面 QoS 探测口 2
+    volumes:
+      - ./config.toml:/opt/fulldesk/config.toml:ro
+      - fulldesk_data:/opt/fulldesk/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:21116/api/v1/health"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+
+  # 推荐公网部署取消下方注释：Caddy 自动申请 Let's Encrypt HTTPS 证书，同时点亮移动端 WebRTC PWA！
+  # caddy:
+  #   image: caddy:2-alpine
+  #   restart: unless-stopped
+  #   ports:
+  #     - "80:80"
+  #     - "443:443"
+  #   volumes:
+  #     - ./Caddyfile:/etc/caddy/Caddyfile:ro
+  #     - caddy_data:/data
+  #     - caddy_config:/config
+  #   depends_on:
+  #     - fulldesk-server
+
+volumes:
+  fulldesk_data:
+  # caddy_data:
+  # caddy_config:

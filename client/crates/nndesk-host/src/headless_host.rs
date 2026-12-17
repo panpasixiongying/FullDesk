@@ -1,0 +1,527 @@
+//! 无头被控端完整运行组合根（`HeadlessHostRuntime`）。
+//!
+//! @author kongweiguang
+
+#[path = "headless_host_config.rs"]
+mod config;
+#[path = "headless_host_sessions.rs"]
+mod sessions;
+
+pub use config::{HeadlessHostConfig, detect_host_platform_capabilities, resolve_assist_auth_mode};
+use config::{format_peer_ticket_summary, spawn_maintenance_tasks};
+use std::sync::RwLock as StdRwLock;
+use std::{
+    collections::HashMap,
+    sync::{Arc, atomic::AtomicBool},
+    time::Duration,
+};
+
+use chrono::Utc;
+use nndesk_application::{
+    AppError, AudioEndpointPort, DefaultHostAuthVerifier, FileTransferService, HostSessionConfig,
+    HostSessionOrchestrator,
+    ports::{
+        media::{DisplayInfo, VirtualDisplayPort},
+        storage::{AppSettings, SecretVault, SettingsStore},
+        system::{HostPowerControlPort, SleepInhibitPort},
+        transport::LanDiscovery,
+    },
+};
+use nndesk_domain::SessionId;
+use nndesk_infrastructure::{
+    DataDirLayout, EncryptedSecretVault, NodeIdentityStore, OwnerKind, SqliteDeviceRepository,
+    SystemClipboardPort, SystemVirtualDisplayPort, TomlSettingsStore, UnattendedPasswordStore,
+    create_permission_checker,
+};
+use nndesk_media::{
+    CaptureFactory, InputInjectorFactory, has_audio_capture_endpoint, has_audio_playback_endpoint,
+    has_paired_virtual_mic_endpoint, probe_local_codecs, probe_local_codecs_isolated,
+    set_hardware_codec_user_enabled, software_only_codec_probe_report,
+};
+use nndesk_transport::{
+    EndpointConfig, IrohTransportEndpoint, LanDiscoveryConfig, MdnsLanDiscovery,
+    VideoDisplayBackpressureHub,
+};
+use tokio::{sync::Mutex as AsyncMutex, task::JoinHandle};
+use tokio_util::sync::CancellationToken;
+use tracing::{info, warn};
+
+use crate::{
+    cloud_sync::HostCloudSyncManager,
+    host_file_security::{
+        create_headless_power_and_viewport_control, detect_is_system_service_process,
+    },
+    host_prefs::{HostRuntimePrefs, map_dto_auth_mode},
+    session_pumps::{CapturerFactoryFn, InjectorFactoryFn, RunningHostSession, SessionPumpDeps},
+    shared_peer::{
+        current_device_os, display_infos_to_descriptors, generate_pin_entropy,
+        resolve_effective_device_name,
+    },
+    terminal_ipc::RemoteTerminalBackend,
+};
+
+pub(super) const SESSION_RECLAIM_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// 加密 Vault 中持久化无人值守挑战响应密钥的命名键。
+pub const UNATTENDED_CHALLENGE_SECRET_VAULT_KEY: &str = "nndesk/unattended/challenge-secret/v1";
+
+/// 生产级无头被控端运行实例。
+pub struct HeadlessHostRuntime {
+    pub(crate) layout: DataDirLayout,
+    pub(crate) device_repo: Arc<SqliteDeviceRepository>,
+    pub(crate) settings_store: Arc<TomlSettingsStore>,
+    pub(crate) vault: Arc<EncryptedSecretVault>,
+    pub(crate) identity_store: NodeIdentityStore,
+    pub(crate) password_store: UnattendedPasswordStore,
+    pub(crate) virtual_display: Arc<dyn VirtualDisplayPort>,
+    pub(crate) system_virtual_display: Option<Arc<SystemVirtualDisplayPort>>,
+    pub(super) headless_display: crate::headless_display_guard::HeadlessDisplayGuard,
+    pub(super) video_backpressure_hub: Arc<VideoDisplayBackpressureHub>,
+    audio_endpoint: Option<Arc<dyn AudioEndpointPort>>,
+    pub(super) sleep_inhibitor: Option<Arc<dyn SleepInhibitPort>>,
+    pub(super) system_control: Arc<dyn HostPowerControlPort>,
+    pub(crate) endpoint: Arc<IrohTransportEndpoint>,
+    pub(crate) lan_discovery: Option<Arc<MdnsLanDiscovery>>,
+    pub(crate) orchestrator: Arc<HostSessionOrchestrator>,
+    pub(crate) cloud_sync: Option<Arc<HostCloudSyncManager>>,
+    pub(crate) loopback_only: bool,
+    pub(crate) allow_file_transfer: Arc<AtomicBool>,
+    pub(crate) prefer_hardware_encoder: Arc<AtomicBool>,
+    pub(crate) preferred_virtual_mic: Arc<StdRwLock<Option<String>>>,
+    pub(crate) runtime_prefs: std::sync::Mutex<HostRuntimePrefs>,
+    pump_deps: SessionPumpDeps,
+    pub(crate) initial_pin: String,
+    pub(crate) unattended_secret_loaded: bool,
+    pub(super) cancel: CancellationToken,
+    accept_task: AsyncMutex<Option<JoinHandle<()>>>,
+    pub(crate) active_sessions: Arc<AsyncMutex<HashMap<SessionId, RunningHostSession>>>,
+    pub(super) shutdown_completed: AtomicBool,
+    pub mcp_human_pause: Arc<nndesk_infrastructure::HumanPauseTracker>,
+    pub(crate) mcp_bridge: std::sync::Mutex<Option<nndesk_infrastructure::McpBridgeServer>>,
+}
+
+impl HeadlessHostRuntime {
+    /// 完整初始化并启动无头被控端服务。
+    pub async fn start(
+        runtime: &tokio::runtime::Handle,
+        config: HeadlessHostConfig,
+    ) -> Result<Arc<Self>, AppError> {
+        let device_repo = Arc::new(SqliteDeviceRepository::open(
+            config.layout.devices_db_path(),
+        )?);
+        let settings_store = Arc::new(TomlSettingsStore::from_layout(&config.layout));
+        let mut settings: AppSettings = settings_store.load().await?;
+        let effective_dev_log_sink = nndesk_application::fork::resolve_effective_dev_log_sink(
+            &settings.relay_policy,
+            &settings.fork,
+            None,
+        );
+        nndesk_infrastructure::configure_dev_log_stream_with_token(
+            settings.fork.dev_log_enabled,
+            &effective_dev_log_sink,
+            Some(&settings.fork.dev_log_token),
+            "host",
+        );
+        let effective_name = resolve_effective_device_name(&settings.device_name);
+        if settings.revision > 0 && settings.device_name != effective_name {
+            let expected_rev = settings.revision;
+            settings.device_name = effective_name.clone();
+            if let Ok(saved) = settings_store
+                .save_if_revision_matches(&settings, expected_rev)
+                .await
+            {
+                settings = saved;
+            }
+        } else {
+            settings.device_name = effective_name;
+        }
+
+        let vault = match config.master_key_provider {
+            Some(provider) => Arc::new(EncryptedSecretVault::new(
+                config.layout.vault_path(),
+                provider,
+            )),
+            None => Arc::new(EncryptedSecretVault::with_keyring_and_fallback(
+                &config.layout,
+            )),
+        };
+        let vault_port: Arc<dyn SecretVault> = vault.clone();
+        let identity_store = NodeIdentityStore::new(Arc::clone(&vault_port));
+        let password_store = UnattendedPasswordStore::new(Arc::clone(&vault_port));
+        let seed = identity_store.load_or_create_seed().await?;
+
+        let persisted_prefs = HostRuntimePrefs::load_from_root(config.layout.root());
+        let has_virtual_display = config.virtual_display.is_some()
+            || config.system_virtual_display.is_some()
+            || cfg!(any(target_os = "windows", target_os = "macos"));
+        let (virtual_display, system_virtual_display): (
+            Arc<dyn VirtualDisplayPort>,
+            Option<Arc<SystemVirtualDisplayPort>>,
+        ) = match (config.virtual_display, config.system_virtual_display) {
+            (Some(vdisp), maybe_sys) => (vdisp, maybe_sys),
+            (None, Some(sys_vdisp)) => {
+                let trait_vdisp: Arc<dyn VirtualDisplayPort> = sys_vdisp.clone();
+                (trait_vdisp, Some(sys_vdisp))
+            }
+            (None, None) => {
+                let sys_vdisp = Arc::new(SystemVirtualDisplayPort::with_state_file(
+                    nndesk_infrastructure::virtual_display_state_path(config.layout.root()),
+                ));
+                sys_vdisp.set_preferred_driver(persisted_prefs.preferred_virtual_display.clone());
+                if !config.loopback_only
+                    && let Err(err) = sys_vdisp.startup_self_heal()
+                {
+                    warn!("无头被控端启动自检还原历史虚拟显示器状态失败：{err}");
+                }
+                let trait_vdisp: Arc<dyn VirtualDisplayPort> = sys_vdisp.clone();
+                (trait_vdisp, Some(sys_vdisp))
+            }
+        };
+        if !config.loopback_only {
+            nndesk_infrastructure::configure_global_state_watchdog_dir(
+                config.layout.root().to_path_buf(),
+            );
+            if let Some(ref sys_vdisp) = system_virtual_display {
+                nndesk_infrastructure::bind_privacy_virtual_display_port(Some(Arc::clone(
+                    sys_vdisp,
+                )));
+            }
+        }
+        let clipboard: Option<Arc<SystemClipboardPort>> = Some(
+            config
+                .clipboard
+                .unwrap_or_else(|| Arc::new(SystemClipboardPort::system())),
+        );
+        let is_system_service = config.follow_input_desktop || detect_is_system_service_process();
+        let owner_kind = if is_system_service {
+            OwnerKind::HostService
+        } else {
+            OwnerKind::UserWorker
+        };
+        let (system_control, viewport_fit): (
+            Arc<dyn HostPowerControlPort>,
+            Option<Arc<nndesk_infrastructure::HostViewportFitController>>,
+        ) = match config.power_control_override {
+            Some(port) => (port, None),
+            None => match config.system_control {
+                Some(adapter) => {
+                    #[cfg(windows)]
+                    {
+                        let ledger_path =
+                            nndesk_infrastructure::resolve_shared_viewport_ledger_path(Some(
+                                config.layout.root(),
+                            ))
+                            .ok();
+                        let ctrl =
+                            Arc::new(nndesk_infrastructure::HostViewportFitController::for_owner(
+                                owner_kind,
+                                ledger_path,
+                            ));
+                        if !config.loopback_only {
+                            let _ = ctrl.startup_self_heal();
+                        }
+                        (
+                            Arc::new(adapter.with_viewport_fit_controller(Arc::clone(&ctrl))),
+                            Some(ctrl),
+                        )
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        (Arc::new(adapter), None)
+                    }
+                }
+                None => {
+                    let (power, ctrl) = create_headless_power_and_viewport_control(
+                        config.layout.root(),
+                        owner_kind,
+                        config.loopback_only,
+                    );
+                    (power, Some(ctrl))
+                }
+            },
+        };
+
+        let effective_hw_pref =
+            config.prefer_hardware_encoder && persisted_prefs.hardware_codec_enabled;
+        let codec_report = if !config.loopback_only {
+            set_hardware_codec_user_enabled(persisted_prefs.hardware_codec_enabled);
+            let root = config.layout.root().to_path_buf();
+            tokio::task::spawn_blocking(move || probe_local_codecs_isolated(Some(&root), false))
+                .await
+                .map_err(|err| {
+                    AppError::Internal(format!("后台隔离探测本机编解码能力失败：{err}"))
+                })?
+                .report
+        } else if !effective_hw_pref {
+            software_only_codec_probe_report()
+        } else {
+            probe_local_codecs()
+        };
+        let resolved_prefer_hw = effective_hw_pref && codec_report.has_hardware_encoder();
+        let displays_override = config.displays_override.clone();
+        let displays: Vec<DisplayInfo> = match config.displays_override {
+            Some(overridden) => overridden,
+            None => CaptureFactory::enumerate_displays().unwrap_or_default(),
+        };
+        let display_descriptors = display_infos_to_descriptors(&displays);
+
+        let startup_relay_hint = if config.loopback_only {
+            nndesk_transport::CustomRelayHint::default()
+        } else {
+            let saved_session_raw = vault
+                .load_secret(crate::cloud_sync::HOST_ACCOUNT_SESSION_VAULT_KEY)
+                .await
+                .ok()
+                .flatten();
+            crate::cloud_sync::extract_startup_custom_relay_hint_with_fallback(
+                saved_session_raw.as_deref(),
+                persisted_prefs.custom_relay_hint.as_ref(),
+                &settings.relay_policy,
+            )
+        };
+
+        let mut ep_config = if config.loopback_only {
+            EndpointConfig::loopback().with_secret_key(*seed)
+        } else {
+            EndpointConfig::default()
+                .with_secret_key(*seed)
+                .with_relay_policy(settings.relay_policy.clone())
+                .with_custom_relay_hint(startup_relay_hint)
+                .with_mdns(false)
+                // 系统服务控制面管道需在 ~1s 内就绪供桌面端接管，中继在后台持续异步重连，不在此长时间阻塞。
+                .with_online_timeout(Duration::from_secs(1))
+        };
+        ep_config.accept_standalone_app =
+            cfg!(windows) && crate::session_vclip_bridge::is_windows_interactive_desktop_session();
+        let endpoint = Arc::new(IrohTransportEndpoint::bind(ep_config).await?);
+
+        let lan_discovery = if !config.loopback_only {
+            match MdnsLanDiscovery::attach_to_transport(&endpoint, LanDiscoveryConfig::default())
+                .await
+            {
+                Ok(mdns) => {
+                    if settings.enable_lan_discovery {
+                        let _ = mdns
+                            .start_advertising(&settings.device_name, current_device_os())
+                            .await;
+                    }
+                    Some(mdns)
+                }
+                Err(err) => {
+                    warn!("无头被控端 mDNS 发现初始化失败，已降级继续运行：{err}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let host_config = HostSessionConfig {
+            host_name: settings.device_name.clone(),
+            host_os: current_device_os(),
+            capabilities: codec_report.host_capabilities(),
+            displays: display_descriptors,
+            default_profile: settings.default_profile.clone(),
+        };
+        let orchestrator = Arc::new(
+            HostSessionOrchestrator::new(
+                settings.access_policy.clone(),
+                host_config,
+                Arc::new(DefaultHostAuthVerifier),
+                Some(Arc::clone(&virtual_display)),
+            )?
+            .with_interactive_desktop(crate::host_net_diag::standalone_app_authorized),
+        );
+
+        let unattended_secret_loaded = match vault
+            .load_secret(UNATTENDED_CHALLENGE_SECRET_VAULT_KEY)
+            .await
+        {
+            Ok(Some(raw_secret)) if !raw_secret.is_empty() => {
+                orchestrator.set_unattended_secret(Some(raw_secret));
+                true
+            }
+            Ok(_) => false,
+            Err(err) => {
+                warn!("加载加密 Vault 无人值守挑战密钥失败：{err}");
+                false
+            }
+        };
+
+        let effective_auth_mode = resolve_assist_auth_mode(
+            config
+                .assist_auth_mode
+                .or_else(|| persisted_prefs.assist_auth_mode.map(map_dto_auth_mode)),
+            settings.access_policy.allow_unattended,
+            unattended_secret_loaded,
+        );
+        orchestrator.set_assist_auth_mode(effective_auth_mode);
+        orchestrator.set_keep_virtual_displays_on_disconnect(
+            persisted_prefs.keep_virtual_displays_on_disconnect,
+        );
+
+        let terminal_enabled = !matches!(
+            config.terminal_backend,
+            RemoteTerminalBackend::Disabled { .. }
+        );
+        let platform_capabilities = config.platform_capabilities_override.unwrap_or_else(|| {
+            let mut caps = system_control.capabilities();
+            caps.supports_virtual_display = caps.supports_virtual_display && has_virtual_display;
+            caps.supports_system_audio =
+                config.enable_audio_capture && has_audio_capture_endpoint();
+            caps.supports_clipboard = clipboard.is_some();
+            caps.supports_mic_passthrough = has_paired_virtual_mic_endpoint();
+            caps.supports_voice_intercom = has_audio_playback_endpoint();
+            caps.supports_remote_terminal = terminal_enabled;
+            if caps.missing_permissions.is_empty() {
+                caps.missing_permissions = create_permission_checker()
+                    .check_permissions()
+                    .missing_permissions;
+            }
+            caps
+        });
+        orchestrator.set_platform_capabilities(platform_capabilities);
+
+        let initial_pin = orchestrator
+            .rotate_temporary_pin_with_policy(generate_pin_entropy()?, Utc::now())?
+            .code()
+            .to_owned();
+
+        let file_transfer = Arc::new(FileTransferService::new());
+        let capturer_factory: CapturerFactoryFn = config.capturer_factory.unwrap_or_else(|| {
+            Arc::new(|display_id, pool| {
+                CaptureFactory::create(Some(display_id), pool).map(|(_, cap)| cap)
+            })
+        });
+        let injector_factory: InjectorFactoryFn = config
+            .injector_factory
+            .unwrap_or_else(|| Arc::new(InputInjectorFactory::create));
+
+        let preferred_virtual_mic = Arc::new(StdRwLock::new(
+            persisted_prefs.preferred_virtual_audio.clone(),
+        ));
+        let effective_allow_file_transfer =
+            config.allow_file_transfer && persisted_prefs.allow_file_transfer;
+        let pump_deps = SessionPumpDeps {
+            config_root: Some(config.layout.root().to_path_buf()),
+            is_system_service,
+            viewport_fit,
+            orchestrator: Arc::clone(&orchestrator),
+            file_transfer,
+            clipboard,
+            system_control: Arc::clone(&system_control),
+            audio_endpoint: config.audio_endpoint.clone(),
+            preferred_virtual_mic: Arc::clone(&preferred_virtual_mic),
+            terminal_backend: config.terminal_backend,
+            default_profile: settings.default_profile.clone(),
+            displays: displays.clone(),
+            displays_override,
+            download_dir: config.layout.root().join("downloads"),
+            allow_file_transfer: effective_allow_file_transfer,
+            prefer_hardware_encoder: resolved_prefer_hw,
+            prefer_vram_zero_copy: config.prefer_vram_zero_copy && resolved_prefer_hw,
+            enable_audio_capture: config.enable_audio_capture,
+            capturer_factory,
+            injector_factory,
+        };
+
+        let cloud_sync = if !config.loopback_only {
+            match HostCloudSyncManager::new(
+                runtime.clone(),
+                Arc::clone(&vault),
+                Arc::clone(&endpoint),
+                Arc::clone(&orchestrator),
+                settings.access_policy.clone(),
+                persisted_prefs.allow_same_account,
+                settings.device_name.clone(),
+            ) {
+                Ok(mgr) => Some(mgr),
+                Err(err) => {
+                    warn!("初始化无头被控端云端同步管理器失败，降级为纯局域网/票据模式：{err}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let allow_file_transfer = Arc::new(AtomicBool::new(effective_allow_file_transfer));
+        let prefer_hardware_encoder = Arc::new(AtomicBool::new(resolved_prefer_hw));
+        let host = Arc::new(Self {
+            layout: config.layout,
+            device_repo,
+            settings_store,
+            vault,
+            identity_store,
+            password_store,
+            virtual_display,
+            headless_display: crate::headless_display_guard::HeadlessDisplayGuard::new(
+                system_virtual_display.clone(),
+            ),
+            video_backpressure_hub: VideoDisplayBackpressureHub::new(),
+            system_virtual_display,
+            audio_endpoint: config.audio_endpoint,
+            sleep_inhibitor: config.sleep_inhibitor,
+            system_control,
+            endpoint,
+            lan_discovery,
+            orchestrator,
+            cloud_sync: cloud_sync.clone(),
+            loopback_only: config.loopback_only,
+            allow_file_transfer,
+            prefer_hardware_encoder,
+            preferred_virtual_mic,
+            runtime_prefs: std::sync::Mutex::new(persisted_prefs),
+            pump_deps,
+            initial_pin,
+            unattended_secret_loaded,
+            cancel: CancellationToken::new(),
+            accept_task: AsyncMutex::new(None),
+            active_sessions: Arc::new(AsyncMutex::new(HashMap::new())),
+            shutdown_completed: AtomicBool::new(false),
+            mcp_human_pause: Arc::new(nndesk_infrastructure::HumanPauseTracker::new()),
+            mcp_bridge: std::sync::Mutex::new(None),
+        });
+
+        let host_mcp_handler = Arc::new(crate::mcp_bridge_server::HostMcpBridgeHandler::new(
+            Arc::downgrade(&host),
+            Arc::clone(&host.mcp_human_pause),
+            settings.uu_engine.clone(),
+        ));
+        match nndesk_infrastructure::McpBridgeServer::start(host.layout.root(), host_mcp_handler)
+            .await
+        {
+            Ok(server) => {
+                *host.mcp_bridge.lock().unwrap_or_else(|p| p.into_inner()) = Some(server);
+            }
+            Err(err) => {
+                warn!("启动无头宿主 MCP 本地回环认证 IPC 桥失败（已忽略，不影响主功能）：{err}");
+            }
+        }
+
+        if let Some(mgr) = cloud_sync {
+            runtime.spawn(async move {
+                mgr.restore_saved_session().await;
+            });
+        }
+
+        let host_for_loop = Arc::clone(&host);
+        let accept_handle = runtime.spawn(async move {
+            host_for_loop.run_accept_loop().await;
+        });
+        *host.accept_task.lock().await = Some(accept_handle);
+        spawn_maintenance_tasks(runtime, &host, config.follow_input_desktop);
+
+        let ticket_summary = format_peer_ticket_summary(&host.endpoint);
+        info!(
+            endpoint_id = %host.local_endpoint_id().short_label(),
+            ticket_summary = %ticket_summary,
+            assist_auth_mode = ?effective_auth_mode,
+            displays = displays.len(),
+            hw_encoder = codec_report.has_hardware_encoder(),
+            root = %host.layout.root().display(),
+            "NNDesk 无头被控端主机已就绪并开始监听入站连接"
+        );
+        Ok(host)
+    }
+}

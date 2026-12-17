@@ -1,0 +1,640 @@
+//! 控制中心「画质」分页（默认页）：码率策略分段胶囊 + 内联 `1~500 Mbps` 自定义滑块、
+//! 目标帧率、色彩采样与编码器、10-bit HDR、硬件编解码加速与加密中转链路策略。
+//!
+//! @author kongweiguang
+
+use gpui_kit::{
+    AnyElement, Context, FontWeight, SharedString, component::slider::Slider, div, prelude::*, px,
+};
+use nndesk_domain::{ChromaSubsampling, ColorDepth, LinkAlgorithmMode, VideoCodecKind};
+
+#[path = "quality_model.rs"]
+mod model;
+pub use model::{
+    BitrateChoice, SOFTWARE_CODEC_LIMIT_NOTE, guard_software_codec_profile_change,
+    resolve_bitrate_slider_event, resolve_chroma_hdr_transition,
+};
+
+use crate::{
+    session::{
+        RemoteSessionView,
+        capabilities::BannerTone,
+        control_center_clarity::{
+            format_resolution_aware_auto_bitrate_hint, render_clarity_enhancement_card,
+        },
+        control_center_kit::{
+            AppleSwitchRowSpec, apple_group_card, apple_section_header, apple_segment_item,
+            apple_segmented_trough, apple_switch_row,
+        },
+    },
+    theme::ThemeTokens,
+};
+
+/// 渲染控制中心「画质」分页：Apple HIG 分组卡片布局，零手抖级联菜单。
+pub(crate) fn render_quality_tab(
+    view: &RemoteSessionView,
+    theme: ThemeTokens,
+    cx: &mut Context<RemoteSessionView>,
+) -> AnyElement {
+    let profile = &view.snapshot.profile;
+    let choice = view.bitrate_choice;
+    let is_custom = view.custom_bitrate_enabled || matches!(choice, BitrateChoice::Custom(_));
+    let live_kbps = if view.snapshot.telemetry.bitrate_kbps > 0 {
+        view.snapshot.telemetry.bitrate_kbps
+    } else {
+        profile.max_bitrate_kbps
+    };
+    let bitrate_summary = match choice {
+        BitrateChoice::Auto => format!(
+            "自动 · {:.1} Mbps",
+            f64::from(live_kbps.max(1_000)) / 1_000.0
+        ),
+        BitrateChoice::Preset(kbps) => format!("{} Mbps", kbps / 1_000),
+        BitrateChoice::Custom(_) => format!("{} Mbps", view.custom_bitrate_preview_mbps),
+    };
+
+    let bitrate_trough = apple_segmented_trough(theme)
+        .child(bitrate_pill(
+            "cc-q-br-auto",
+            "自动",
+            BitrateChoice::Auto,
+            choice == BitrateChoice::Auto && !view.custom_bitrate_enabled,
+            theme,
+            cx,
+        ))
+        .child(bitrate_pill(
+            "cc-q-br-smooth",
+            "流畅",
+            BitrateChoice::Preset(BitrateChoice::HD_KBPS),
+            choice == BitrateChoice::Preset(BitrateChoice::HD_KBPS),
+            theme,
+            cx,
+        ))
+        .child(bitrate_pill(
+            "cc-q-br-balanced",
+            "均衡",
+            BitrateChoice::Preset(BitrateChoice::ULTRA_HD_KBPS),
+            choice == BitrateChoice::Preset(BitrateChoice::ULTRA_HD_KBPS),
+            theme,
+            cx,
+        ))
+        .child(bitrate_pill(
+            "cc-q-br-high",
+            "高码率",
+            BitrateChoice::Preset(BitrateChoice::ORIGINAL_KBPS),
+            choice == BitrateChoice::Preset(BitrateChoice::ORIGINAL_KBPS),
+            theme,
+            cx,
+        ))
+        .child(apple_segment_item(
+            "cc-q-br-custom",
+            "自定义",
+            is_custom,
+            false,
+            theme,
+            cx.listener(|view, _, window, cx| {
+                if !view.custom_bitrate_enabled {
+                    view.toggle_custom_bitrate_mode(true, Some(window), cx);
+                }
+            }),
+        ));
+
+    let bitrate_card = apple_group_card(theme)
+        .child(apple_section_header(
+            theme,
+            "码率策略",
+            Some(SharedString::from(bitrate_summary)),
+        ))
+        .child(bitrate_trough)
+        .child(
+            div()
+                .px(px(2.0))
+                .pt(px(2.0))
+                .text_size(px(10.5))
+                .text_color(theme.muted)
+                .line_height(px(16.0))
+                .child({
+                    let (w, h) = view.effective_resolution();
+                    format_resolution_aware_auto_bitrate_hint(w, h, profile)
+                }),
+        )
+        .when(is_custom, |card| {
+            let preview_mbps = view.custom_bitrate_preview_mbps;
+            card.child(
+                div()
+                    .flex_shrink_0()
+                    .pt(px(4.0))
+                    .px(px(2.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(theme.muted)
+                                    .child("目标码率上限"),
+                            )
+                            .child(
+                                div()
+                                    .font_family(ThemeTokens::mono_font_family())
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.accent)
+                                    .child(format!("{preview_mbps} Mbps")),
+                            ),
+                    )
+                    .child(Slider::new(&view.custom_bitrate_slider))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .font_family(ThemeTokens::mono_font_family())
+                            .text_size(px(10.0))
+                            .text_color(theme.subtle)
+                            .child("1 Mbps")
+                            .child("拖动预览 · 松手提交")
+                            .child("500 Mbps"),
+                    ),
+            )
+        });
+
+    let fps_card = apple_group_card(theme)
+        .child(apple_section_header(
+            theme,
+            "目标帧率",
+            Some(SharedString::from(format!("{} fps", profile.target_fps))),
+        ))
+        .child(
+            apple_segmented_trough(theme)
+                .child(fps_pill(
+                    "cc-q-fps-30",
+                    "30",
+                    30,
+                    profile.target_fps,
+                    theme,
+                    cx,
+                ))
+                .child(fps_pill(
+                    "cc-q-fps-60",
+                    "60",
+                    60,
+                    profile.target_fps,
+                    theme,
+                    cx,
+                ))
+                .child(fps_pill(
+                    "cc-q-fps-90",
+                    "90",
+                    90,
+                    profile.target_fps,
+                    theme,
+                    cx,
+                ))
+                .child(fps_pill(
+                    "cc-q-fps-144",
+                    "144",
+                    144,
+                    profile.target_fps,
+                    theme,
+                    cx,
+                )),
+        );
+
+    let hw_enabled = view.control_ack.hardware_codec_enabled;
+    let hw_pending = view.control_ack.pending_hardware_codec.is_some();
+    let eff_chroma = if hw_enabled {
+        profile.chroma
+    } else {
+        ChromaSubsampling::Yuv420
+    };
+    let eff_codec = if hw_enabled {
+        profile.preferred_codec
+    } else {
+        VideoCodecKind::H264
+    };
+    let eff_hdr = hw_enabled && profile.color_depth == ColorDepth::Bit10;
+    let hdr_subtitle = if !hw_enabled {
+        "打不开：需要先开启下方「硬件编解码加速」；开启后选择 HEVC/AV1 编码，并确认主控端与被控端 GPU 都支持 HDR10"
+    } else {
+        "需要 HEVC/AV1 编码且主控端与被控端 GPU 都支持 HDR10；与「锐利 4:4:4」硬件互斥，启用 HDR 会自动切回常规 4:2:0"
+    };
+
+    let color_codec_card = apple_group_card(theme)
+        .child(apple_section_header(theme, "色彩与编码", None))
+        .child(
+            apple_segmented_trough(theme)
+                .child(apple_segment_item(
+                    "cc-q-chroma-420",
+                    "常规 4:2:0",
+                    eff_chroma == ChromaSubsampling::Yuv420,
+                    false,
+                    theme,
+                    cx.listener(|view, _, _, cx| {
+                        let (next, note) = resolve_chroma_hdr_transition(
+                            &view.snapshot.profile,
+                            Some(ChromaSubsampling::Yuv420),
+                            None,
+                            true,
+                        );
+                        view.apply_profile_with_note(next, note, cx);
+                    }),
+                ))
+                .child(apple_segment_item(
+                    "cc-q-chroma-444",
+                    "锐利 4:4:4",
+                    eff_chroma == ChromaSubsampling::Yuv444,
+                    !hw_enabled,
+                    theme,
+                    cx.listener(|view, _, _, cx| {
+                        if let Some(reason) = guard_software_codec_profile_change(
+                            view.control_ack.hardware_codec_enabled,
+                            None,
+                            Some(ChromaSubsampling::Yuv444),
+                            None,
+                        ) {
+                            view.show_banner_with_tone(BannerTone::Info, reason, cx);
+                            return;
+                        }
+                        let (next, note) = resolve_chroma_hdr_transition(
+                            &view.snapshot.profile,
+                            Some(ChromaSubsampling::Yuv444),
+                            None,
+                            true,
+                        );
+                        view.apply_profile_with_note(next, note, cx);
+                    }),
+                )),
+        )
+        .child(
+            apple_segmented_trough(theme)
+                .child(codec_pill(
+                    "cc-q-codec-hevc",
+                    "HEVC",
+                    VideoCodecKind::Hevc,
+                    eff_codec,
+                    !hw_enabled,
+                    theme,
+                    cx,
+                ))
+                .child(codec_pill(
+                    "cc-q-codec-av1",
+                    "AV1",
+                    VideoCodecKind::Av1,
+                    eff_codec,
+                    !hw_enabled,
+                    theme,
+                    cx,
+                ))
+                .child(codec_pill(
+                    "cc-q-codec-h264",
+                    "H.264",
+                    VideoCodecKind::H264,
+                    eff_codec,
+                    false,
+                    theme,
+                    cx,
+                )),
+        )
+        .child(apple_switch_row(
+            AppleSwitchRowSpec {
+                id: "cc-q-hdr10",
+                label: SharedString::from("10-bit HDR"),
+                subtitle: Some(SharedString::from(hdr_subtitle)),
+                checked: eff_hdr,
+                disabled: !hw_enabled,
+                disabled_badge: None,
+            },
+            theme,
+            cx.listener(|view, checked: &bool, _, cx| {
+                if let Some(reason) = guard_software_codec_profile_change(
+                    view.control_ack.hardware_codec_enabled,
+                    None,
+                    None,
+                    Some(*checked),
+                ) {
+                    view.show_banner_with_tone(BannerTone::Info, reason, cx);
+                    return;
+                }
+                let (next, note) = resolve_chroma_hdr_transition(
+                    &view.snapshot.profile,
+                    None,
+                    Some(*checked),
+                    true,
+                );
+                view.apply_profile_with_note(next, note, cx);
+            }),
+            Some(Box::new(cx.listener(|view, _, _, cx| {
+                view.show_banner_with_tone(
+                    BannerTone::Info,
+                    "10-bit HDR 需要先开启「硬件编解码加速」，并选择 HEVC/AV1；同时主控端与被控端 GPU 都要支持 HDR10",
+                    cx,
+                );
+            }))),
+        ))
+        .child(apple_switch_row(
+            AppleSwitchRowSpec {
+                id: "cc-q-hwcodec",
+                label: SharedString::from("硬件编解码加速"),
+                subtitle: Some(SharedString::from(if hw_pending {
+                    "正在等待被控端确认编解码切换…"
+                } else {
+                    "提升高分辨率与高刷新率流畅度"
+                })),
+                checked: hw_enabled,
+                disabled: hw_pending,
+                disabled_badge: None,
+            },
+            theme,
+            cx.listener(|view, checked: &bool, _, cx| {
+                view.toggle_hardware_codec(*checked, cx);
+            }),
+            Some(Box::new(cx.listener(|view, _, _, cx| {
+                view.show_banner_with_tone(
+                    BannerTone::Info,
+                    "正在等待被控端确认硬件编解码切换…",
+                    cx,
+                );
+            }))),
+        ));
+
+    let handoff = view.bridge.carrier_handoff_snapshot();
+    let active_link_mode = view.bridge.current_link_mode();
+    let carrier_busy = view.carrier_switch_busy || handoff.phase.is_in_progress();
+    let carrier_trailing = if carrier_busy {
+        handoff.phase.label().to_owned()
+    } else {
+        format!("Epoch #{} · 零断流", handoff.epoch)
+    };
+    let carrier_hint = match active_link_mode {
+        LinkAlgorithmMode::Classic => {
+            "经典原生：直接走 Iroh QUIC，不额外处理数据；局域网/稳定宽带首选，延迟最低、最省 CPU"
+        }
+        LinkAlgorithmMode::UuEnhanced => {
+            "Full 协议（FF 数据面）：在 QUIC 上做包长黑洞绕行、ECMP 4 路择优与置信界 FEC；适合跨公网弱网，局域网下体感接近原生"
+        }
+        LinkAlgorithmMode::FakeTcpStealth => {
+            "Fake-TCP：把流量伪装成 TLS 1.3/TCP 443，专治 UDP 被封或企业 DPI 拦截；需 Npcap/RST 规则，正常局域网不建议"
+        }
+    };
+
+    let relay_card = apple_group_card(theme)
+        .child(apple_section_header(
+            theme,
+            "传输协议（无感热切）",
+            Some(SharedString::from(carrier_trailing)),
+        ))
+        .child(
+            apple_segmented_trough(theme)
+                .child(carrier_mode_pill(
+                    "cc-q-proto-classic",
+                    "经典原生",
+                    LinkAlgorithmMode::Classic,
+                    active_link_mode,
+                    carrier_busy,
+                    theme,
+                    cx,
+                ))
+                .child(carrier_mode_pill(
+                    "cc-q-proto-uu",
+                    "Full 协议",
+                    LinkAlgorithmMode::UuEnhanced,
+                    active_link_mode,
+                    carrier_busy,
+                    theme,
+                    cx,
+                ))
+                .child(carrier_mode_pill(
+                    "cc-q-proto-faketcp",
+                    "Fake-TCP",
+                    LinkAlgorithmMode::FakeTcpStealth,
+                    active_link_mode,
+                    carrier_busy,
+                    theme,
+                    cx,
+                )),
+        )
+        .child(
+            div()
+                .px(px(2.0))
+                .text_size(px(10.5))
+                .text_color(theme.muted)
+                .child(carrier_hint),
+        )
+        .child({
+            let tele = &view.snapshot.telemetry.uu_engine;
+            let score_text = if tele.experience_score > 0 {
+                format!("FF 数据面评分 {}/100", tele.experience_score)
+            } else {
+                format!("FF 数据面已启用 {}/12 项", tele.active_count)
+            };
+            let raw_pct = f32::from(tele.raw_loss_pct_x10) / 10.0;
+            let res_pct = f32::from(tele.residual_loss_pct_x10) / 10.0;
+            let pmtu = if tele.effective_pmtu_bytes > 0 {
+                tele.effective_pmtu_bytes
+            } else {
+                1_400
+            };
+            let shield_line = if tele.drop_window_lo > 0 && tele.drop_window_hi >= tele.drop_window_lo
+            {
+                format!(
+                    "已绕过黑洞 [{}-{}B] · PMTU {pmtu}B · 无感救回 {} 包",
+                    tele.drop_window_lo, tele.drop_window_hi, tele.fec_recovered_packets
+                )
+            } else {
+                format!(
+                    "丢包 {raw_pct:.1}% → {res_pct:.1}% · PMTU {pmtu}B · 无感救回 {} 包",
+                    tele.fec_recovered_packets
+                )
+            };
+            div()
+                .px(px(8.0))
+                .py(px(6.0))
+                .rounded(px(7.0))
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.background)
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(10.5))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.accent)
+                                .child(score_text),
+                        )
+                        .child(
+                            div()
+                                .text_color(theme.muted)
+                                .child(format!("FEC: {}", tele.fec_tier.label())),
+                        ),
+                )
+                .child(
+                    div()
+                        .font_family(ThemeTokens::mono_font_family())
+                        .text_size(px(10.0))
+                        .text_color(theme.muted)
+                        .child(shield_line),
+                )
+        })
+        .child(
+            div()
+                .px(px(2.0))
+                .text_size(px(10.5))
+                .text_color(theme.muted)
+                .line_height(px(16.0))
+                .child(
+                    "怎么选：局域网优先经典原生；跨网丢包/限速选 Full 企业级协议（FF 数据面包长避坑 + ECMP 择优 + 置信界 FEC）；UDP 被封或企业防火墙拦截才用 Fake-TCP。局域网下三者体感接近是正常的。",
+                ),
+        )
+        .child(apple_switch_row(
+            AppleSwitchRowSpec {
+                id: "cc-q-force-relay",
+                label: SharedString::from("优先加密中转"),
+                subtitle: Some(SharedString::from(
+                    "直连丢包或抖动时切至加密中转，仅本次会话有效",
+                )),
+                checked: view.force_relay_enabled,
+                disabled: false,
+                disabled_badge: None,
+            },
+            theme,
+            cx.listener(|view, checked: &bool, _, cx| {
+                view.toggle_force_relay(*checked, cx);
+            }),
+            None,
+        ));
+
+    let clarity_card = render_clarity_enhancement_card(view, eff_hdr, theme, cx);
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(bitrate_card)
+        .child(fps_card)
+        .child(color_codec_card)
+        .child(clarity_card)
+        .child(relay_card)
+        .into_any_element()
+}
+
+/// 渲染码率策略预设分段项；不提前乐观覆写 `custom_bitrate_enabled`，仅在桥接提交成功后更新状态。
+fn bitrate_pill(
+    id: &'static str,
+    label: &'static str,
+    choice: BitrateChoice,
+    selected: bool,
+    theme: ThemeTokens,
+    cx: &mut Context<RemoteSessionView>,
+) -> AnyElement {
+    apple_segment_item(
+        id,
+        label,
+        selected,
+        false,
+        theme,
+        cx.listener(move |view, _, _, cx| {
+            let _ = view.select_bitrate_choice(choice, cx);
+        }),
+    )
+}
+
+/// 渲染目标帧率分段胶囊按钮。
+fn fps_pill(
+    id: &'static str,
+    label: &'static str,
+    fps: u16,
+    current_fps: u16,
+    theme: ThemeTokens,
+    cx: &mut Context<RemoteSessionView>,
+) -> AnyElement {
+    apple_segment_item(
+        id,
+        label,
+        current_fps == fps,
+        false,
+        theme,
+        cx.listener(move |view, _, _, cx| {
+            let mut next = view.snapshot.profile.clone();
+            next.target_fps = fps;
+            view.apply_profile_with_note(next, format!("目标帧率已切换为 {fps} fps"), cx);
+        }),
+    )
+}
+
+/// 渲染视频编码器分段胶囊按钮；切回 H.264 时同步关闭锐利 4:4:4 与 10-bit HDR 并提示。
+fn codec_pill(
+    id: &'static str,
+    label: &'static str,
+    codec: VideoCodecKind,
+    current: VideoCodecKind,
+    disabled: bool,
+    theme: ThemeTokens,
+    cx: &mut Context<RemoteSessionView>,
+) -> AnyElement {
+    apple_segment_item(
+        id,
+        label,
+        current == codec,
+        disabled,
+        theme,
+        cx.listener(move |view, _, _, cx| {
+            if let Some(reason) = guard_software_codec_profile_change(
+                view.control_ack.hardware_codec_enabled,
+                Some(codec),
+                None,
+                None,
+            ) {
+                view.show_banner_with_tone(BannerTone::Info, reason, cx);
+                return;
+            }
+            let mut next = view.snapshot.profile.clone();
+            next.preferred_codec = codec;
+            let mut note = "编码器已热切换生效";
+            if codec == VideoCodecKind::H264 {
+                let downgraded = next.chroma == ChromaSubsampling::Yuv444
+                    || next.color_depth == ColorDepth::Bit10;
+                next.chroma = ChromaSubsampling::Yuv420;
+                next.color_depth = ColorDepth::Bit8;
+                if downgraded {
+                    note = "已切换为 H.264，锐利 4:4:4 与 10-bit HDR 已自动关闭";
+                }
+            }
+            view.apply_profile_with_note(next, note, cx);
+        }),
+    )
+}
+
+/// 渲染会话控制中心内的传输协议平滑切换分段胶囊按钮（先建后切，失败零断帧回滚）。
+fn carrier_mode_pill(
+    id: &'static str,
+    label: &'static str,
+    target: LinkAlgorithmMode,
+    current: LinkAlgorithmMode,
+    busy: bool,
+    theme: ThemeTokens,
+    cx: &mut Context<RemoteSessionView>,
+) -> AnyElement {
+    apple_segment_item(
+        id,
+        label,
+        current == target,
+        busy && current != target,
+        theme,
+        cx.listener(move |view, _, _, cx| {
+            view.switch_transport_protocol_smooth(target, cx);
+        }),
+    )
+}

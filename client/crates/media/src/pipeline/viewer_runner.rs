@@ -1,0 +1,489 @@
+//! 主控端专用高优先级解码管线线程（`ViewerMediaRunner`）：
+//! 通过有界 `crossbeam-channel` 零阻塞接收编码帧，驱动 `VideoDecoder` 写入深度=1 的 `AtomicLatestFrameSlot`；
+//! 解码报错、入站满队丢包、冲刷后孤立 P 帧返回 `Ok(None)` 或跨编解码器切换失败时立即触发 `on_idr_needed` 请求恢复，
+//! 在未真正解出 IDR 关键帧前每 `500ms` 自动周期催促自愈，连续报错 ≥3 次自动原地热重建解码器。
+//!
+//! @author kongweiguang
+
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError, bounded};
+use nndesk_application::{
+    AppError, ShutdownDeadline,
+    ports::media::{DecodedFrame, EncodedFrame, VideoDecoder},
+};
+use nndesk_domain::{SharpnessMode, VideoCodecKind};
+use nndesk_protocol::{FrameFlags, compute_frame_delay_ms};
+use tracing::warn;
+
+use crate::{
+    codec::{DecoderFactory, annex_b::ParameterSetCache},
+    frame_pool::{AtomicLatestFrameSlot, FrameBufferPool},
+    pipeline::{
+        HighResTimerGuard, elevate_current_thread_priority, join_with_deadline,
+        still_lossless::ViewerStillLosslessCompositor,
+        viewer_codec_switch::{
+            CodecSwitchOutcome, CodecSwitchTracker, SharedCodecSwitchState, ViewerCommand,
+            ViewerDecodeRuntime, coalesce_pending_viewer_commands,
+        },
+        viewer_recovery::ViewerIdrRecoveryState,
+    },
+};
+
+/// 连续解码报错触发解码器原地热重建的阈值（≥3 次）。
+pub const DECODER_REBUILD_ERROR_THRESHOLD: u32 = 3;
+
+/// 解码线程进入 `awaiting_idr` 等待态后，自动周期催促 `on_idr_needed` 的间隔（500ms）。
+pub const VIEWER_IDR_STALL_RETRY_INTERVAL: Duration = Duration::from_millis(500);
+
+/// 解码器需要远端立即补发 IDR 关键帧（或重协商）时的无耦合通知回调。
+pub type ViewerIdrNeededCallback = Arc<dyn Fn() + Send + Sync>;
+
+/// 解码器原地重建闭包签名：输入 `(codec, prefer_hardware)` 返回全新解码器实例。
+pub type DecoderRebuilder =
+    Box<dyn FnMut(VideoCodecKind, bool) -> Result<Box<dyn VideoDecoder>, AppError> + Send>;
+
+/// 主控端解码管线运行统计快照（含单帧编码+解码微秒耗时、真实未解码队列深度与最新已解帧序号）。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ViewerMediaStats {
+    pub decoded_frames: u64,
+    pub decode_errors: u64,
+    pub decoder_rebuilds: u64,
+    pub dropped_input_packets: u64,
+    pub overwritten_decoded_frames: u64,
+    pub last_encode_time_us: u32,
+    pub last_decode_time_us: u32,
+    pub last_decoded_frame_seq: u64,
+    pub pending_decode_packets: u32,
+}
+
+impl ViewerMediaStats {
+    /// 计算最近一帧端到端编码+解码处理耗时 `ms frm.`（毫秒）。
+    pub fn frame_delay_ms(&self) -> f32 {
+        compute_frame_delay_ms(self.last_encode_time_us, self.last_decode_time_us)
+    }
+}
+
+pub(crate) struct SharedViewerCounters {
+    pub(crate) decoded_frames: AtomicU64,
+    pub(crate) decode_errors: AtomicU64,
+    pub(crate) decoder_rebuilds: AtomicU64,
+    pub(crate) dropped_input_packets: AtomicU64,
+    pub(crate) overwritten_decoded_frames: AtomicU64,
+    pub(crate) last_encode_time_us: AtomicU32,
+    pub(crate) last_decode_time_us: AtomicU32,
+    pub(crate) last_decoded_frame_seq: AtomicU64,
+    pub(crate) pending_decode_packets: AtomicU32,
+}
+
+impl SharedViewerCounters {
+    /// 创建零初值的无锁主控端解码统计计数器集合。
+    fn new() -> Self {
+        Self {
+            decoded_frames: AtomicU64::new(0),
+            decode_errors: AtomicU64::new(0),
+            decoder_rebuilds: AtomicU64::new(0),
+            dropped_input_packets: AtomicU64::new(0),
+            overwritten_decoded_frames: AtomicU64::new(0),
+            last_encode_time_us: AtomicU32::new(0),
+            last_decode_time_us: AtomicU32::new(0),
+            last_decoded_frame_seq: AtomicU64::new(0),
+            pending_decode_packets: AtomicU32::new(0),
+        }
+    }
+
+    /// 采样一份当前时刻的无锁主控端统计快照。
+    fn snapshot(&self) -> ViewerMediaStats {
+        ViewerMediaStats {
+            decoded_frames: self.decoded_frames.load(Ordering::Relaxed),
+            decode_errors: self.decode_errors.load(Ordering::Relaxed),
+            decoder_rebuilds: self.decoder_rebuilds.load(Ordering::Relaxed),
+            dropped_input_packets: self.dropped_input_packets.load(Ordering::Relaxed),
+            overwritten_decoded_frames: self.overwritten_decoded_frames.load(Ordering::Relaxed),
+            last_encode_time_us: self.last_encode_time_us.load(Ordering::Relaxed),
+            last_decode_time_us: self.last_decode_time_us.load(Ordering::Relaxed),
+            last_decoded_frame_seq: self.last_decoded_frame_seq.load(Ordering::Acquire),
+            pending_decode_packets: self.pending_decode_packets.load(Ordering::Acquire),
+        }
+    }
+
+    /// 无下溢饱和扣减待解码包计数（队列合并/单帧处理完成/停机清理共用，杜绝鬼影帧漂移）。
+    pub(crate) fn sub_pending_packets(&self, count: u32) {
+        if count == 0 {
+            return;
+        }
+        let _ = self
+            .pending_decode_packets
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_sub(count))
+            });
+    }
+}
+
+/// 主控端独立解码 OS 线程运行器。
+pub struct ViewerMediaRunner {
+    input_tx: Sender<ViewerCommand>,
+    latest_slot: Arc<AtomicLatestFrameSlot<DecodedFrame>>,
+    needs_idr: Arc<AtomicBool>,
+    input_drop_flag: Arc<AtomicBool>,
+    on_idr_needed: Arc<Mutex<Option<ViewerIdrNeededCallback>>>,
+    stop_flag: Arc<AtomicBool>,
+    counters: Arc<SharedViewerCounters>,
+    codec_switch_state: Arc<SharedCodecSwitchState>,
+    sharpness_mode: Arc<AtomicU8>,
+    still_lossless_active: Arc<AtomicBool>,
+    join_handle: Option<JoinHandle<()>>,
+}
+
+impl ViewerMediaRunner {
+    /// 启动高优先级解码 OS 线程；连续解码失败 ≥3 次时默认通过 `DecoderFactory::create` 原地热重建解码器。
+    pub fn spawn(
+        decoder: Box<dyn VideoDecoder>,
+        input_queue_depth: usize,
+        recycle_pool: Option<FrameBufferPool>,
+    ) -> Result<Self, AppError> {
+        Self::spawn_with_rebuilder(
+            decoder,
+            input_queue_depth,
+            recycle_pool,
+            Box::new(|codec, prefer_hw| DecoderFactory::create(codec, prefer_hw).map(|(_, d)| d)),
+        )
+    }
+
+    /// 启动带自定义原地重建工厂的高优先级解码线程。
+    pub fn spawn_with_rebuilder(
+        decoder: Box<dyn VideoDecoder>,
+        input_queue_depth: usize,
+        recycle_pool: Option<FrameBufferPool>,
+        rebuilder: DecoderRebuilder,
+    ) -> Result<Self, AppError> {
+        let (input_tx, input_rx) = bounded::<ViewerCommand>(input_queue_depth.max(2));
+        let latest_slot = Arc::new(AtomicLatestFrameSlot::<DecodedFrame>::new());
+        let needs_idr = Arc::new(AtomicBool::new(false));
+        let input_drop_flag = Arc::new(AtomicBool::new(false));
+        let on_idr_needed = Arc::new(Mutex::new(None));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let counters = Arc::new(SharedViewerCounters::new());
+        let codec_switch_state = Arc::new(SharedCodecSwitchState::new());
+        let sharpness_mode = Arc::new(AtomicU8::new(SharpnessMode::Off.as_u8()));
+        let still_lossless_active = Arc::new(AtomicBool::new(false));
+
+        let ctx = ViewerLoopContext {
+            input_rx,
+            input_drop_flag: Arc::clone(&input_drop_flag),
+            stop_flag: Arc::clone(&stop_flag),
+            runtime: ViewerDecodeRuntime {
+                decoder,
+                rebuilder,
+                latest_slot: Arc::clone(&latest_slot),
+                needs_idr: Arc::clone(&needs_idr),
+                on_idr_needed: Arc::clone(&on_idr_needed),
+                recycle_pool,
+                counters: Arc::clone(&counters),
+                codec_switch_state: Arc::clone(&codec_switch_state),
+                sharpness_mode: Arc::clone(&sharpness_mode),
+                still_lossless_active: Arc::clone(&still_lossless_active),
+                still_compositor: ViewerStillLosslessCompositor::new(),
+                cas_scratch: Vec::new(),
+                #[cfg(windows)]
+                gpu_cas: None,
+                param_cache: ParameterSetCache::new(),
+                idr_guard: ViewerIdrRecoveryState::default(),
+                switch_tracker: CodecSwitchTracker::default(),
+                consecutive_errors: 0,
+                consecutive_none_packets: 0,
+                consecutive_none_idrs: 0,
+                consecutive_hw_rebuilds: 0,
+            },
+        };
+        let join_handle = thread::Builder::new()
+            .name("nndesk-viewer-media".to_owned())
+            .spawn(move || {
+                #[cfg(windows)]
+                let _com_scope = crate::codec::win_mf_common::MediaThreadComScope;
+                let _timer_guard = HighResTimerGuard::acquire();
+                elevate_current_thread_priority();
+                run_viewer_loop(ctx);
+            })
+            .map_err(|err| AppError::Media(format!("启动主控端解码线程失败：{err}")))?;
+
+        Ok(Self {
+            input_tx,
+            latest_slot,
+            needs_idr,
+            input_drop_flag,
+            on_idr_needed,
+            stop_flag,
+            counters,
+            codec_switch_state,
+            sharpness_mode,
+            still_lossless_active,
+            join_handle: Some(join_handle),
+        })
+    }
+
+    /// 实时切换主控端本地 AMD FidelityFX CAS 画面锐化档位（无锁原子生效，不中断解码流）。
+    pub fn set_sharpness_mode(&self, mode: SharpnessMode) {
+        self.sharpness_mode.store(mode.as_u8(), Ordering::Release);
+    }
+
+    /// 读取当前生效的主控端本地 CAS 锐化档位。
+    pub fn sharpness_mode(&self) -> SharpnessMode {
+        SharpnessMode::from_u8(self.sharpness_mode.load(Ordering::Acquire))
+    }
+
+    /// 返回共享无锁锐化原子句柄，便于上层会话在不持有异步管线锁的情况下即时更新所有活跃解码器。
+    pub fn sharpness_handle(&self) -> Arc<AtomicU8> {
+        Arc::clone(&self.sharpness_mode)
+    }
+
+    /// 查询当前画面是否正处于静帧无损补丁叠加生效态（生效期间自动跳过 CAS 锐化）。
+    pub fn is_still_lossless_active(&self) -> bool {
+        self.still_lossless_active.load(Ordering::Acquire)
+    }
+
+    /// 注册或更新解码需要 IDR 时的通知回调；若绑定前已处于等待 IDR 态则立即触发一次。
+    pub fn set_on_idr_needed(&self, callback: ViewerIdrNeededCallback) {
+        let immediate = Arc::clone(&callback);
+        if let Ok(mut guard) = self.on_idr_needed.lock() {
+            *guard = Some(callback);
+        }
+        if self.needs_idr.load(Ordering::Acquire) {
+            immediate();
+        }
+    }
+
+    /// 原子消费一次解码线程上报的“急需 IDR / 重协商自愈”信号。
+    pub fn take_decoder_idr_request(&self) -> bool {
+        self.needs_idr.swap(false, Ordering::AcqRel)
+    }
+
+    /// 查询当前是否因跨编解码器热切换失败而处于显式阻断恢复态（返回被阻断的目标编码类型）。
+    pub fn failed_codec_switch(&self) -> Option<VideoCodecKind> {
+        self.codec_switch_state.blocked_codec()
+    }
+
+    /// 返回累计发生的跨编解码器切换失败次数。
+    pub fn codec_switch_failures(&self) -> u64 {
+        self.codec_switch_state.failure_count()
+    }
+
+    /// 零阻塞向解码线程投递一帧压缩包；队列满时计入丢弃并置位 IDR 恢复标志。
+    pub fn try_submit_encoded(&self, packet: EncodedFrame) -> bool {
+        match self.input_tx.try_send(ViewerCommand::Packet(packet)) {
+            Ok(()) => {
+                self.counters
+                    .pending_decode_packets
+                    .fetch_add(1, Ordering::AcqRel);
+                true
+            }
+            Err(TrySendError::Full(_)) => {
+                self.counters
+                    .dropped_input_packets
+                    .fetch_add(1, Ordering::Relaxed);
+                self.input_drop_flag.store(true, Ordering::Release);
+                false
+            }
+            Err(TrySendError::Disconnected(_)) => false,
+        }
+    }
+
+    /// 通知解码器清空内部参考帧缓存与最新帧槽。
+    pub fn request_flush(&self) {
+        let _ = self.latest_slot.clear();
+        let _ = self.input_tx.try_send(ViewerCommand::Flush);
+    }
+
+    /// 返回共享的深度=1 最新解码帧槽引用。
+    pub fn latest_frame_slot(&self) -> Arc<AtomicLatestFrameSlot<DecodedFrame>> {
+        Arc::clone(&self.latest_slot)
+    }
+
+    /// 返回当前解码统计快照。
+    pub fn stats(&self) -> ViewerMediaStats {
+        self.counters.snapshot()
+    }
+
+    /// 返回最新一帧真实端到端编码+解码处理耗时 `ms frm.`（毫秒）。
+    pub fn last_frame_delay_ms(&self) -> f32 {
+        self.stats().frame_delay_ms()
+    }
+
+    /// 在给定 `ShutdownDeadline` 内优雅停止解码线程并回收硬件解码器。
+    pub fn shutdown(&mut self, deadline: ShutdownDeadline) -> Result<(), AppError> {
+        self.stop_runner(deadline)
+    }
+
+    /// 向解码工作线程发送停机信号并在截止时间预算内等待其汇合退出。
+    fn stop_runner(&mut self, deadline: ShutdownDeadline) -> Result<(), AppError> {
+        self.stop_flag.store(true, Ordering::Release);
+        self.latest_slot.close();
+        let _ = self.input_tx.try_send(ViewerCommand::Stop);
+        join_with_deadline(&mut self.join_handle, deadline, "nndesk-viewer-media")
+    }
+}
+
+impl Drop for ViewerMediaRunner {
+    /// 析构兜底：确保未显式调用 `shutdown` 时也在有界超时内关闭主控端解码线程。
+    fn drop(&mut self) {
+        let _ = self.stop_runner(ShutdownDeadline::from_timeout(Duration::from_secs(2)));
+    }
+}
+
+struct ViewerLoopContext {
+    input_rx: Receiver<ViewerCommand>,
+    input_drop_flag: Arc<AtomicBool>,
+    stop_flag: Arc<AtomicBool>,
+    runtime: ViewerDecodeRuntime,
+}
+
+/// 主控端独立解码工作线程主事件循环：合并队列追平、阻断异构编码包、驱动解码与 IDR 自愈闭环。
+fn run_viewer_loop(ctx: ViewerLoopContext) {
+    let ViewerLoopContext {
+        input_rx,
+        input_drop_flag,
+        stop_flag,
+        mut runtime,
+    } = ctx;
+
+    let mut pending_cmds: VecDeque<ViewerCommand> = VecDeque::with_capacity(16);
+
+    while !stop_flag.load(Ordering::Acquire) {
+        if input_drop_flag.swap(false, Ordering::AcqRel) {
+            runtime.idr_guard.mark_idr_needed(
+                &runtime.needs_idr,
+                &runtime.on_idr_needed,
+                Instant::now(),
+            );
+        }
+        while let Ok(cmd) = input_rx.try_recv() {
+            pending_cmds.push_back(cmd);
+        }
+        if pending_cmds.is_empty() {
+            match input_rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(cmd) => {
+                    pending_cmds.push_back(cmd);
+                    while let Ok(more) = input_rx.try_recv() {
+                        pending_cmds.push_back(more);
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    runtime.idr_guard.poll_periodic_retry(
+                        &runtime.needs_idr,
+                        &runtime.on_idr_needed,
+                        Instant::now(),
+                    );
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        let drained_packets = coalesce_pending_viewer_commands(&mut pending_cmds);
+        if drained_packets > 0 {
+            runtime
+                .counters
+                .sub_pending_packets(u32::try_from(drained_packets).unwrap_or(u32::MAX));
+        }
+        let Some(next_cmd) = pending_cmds.pop_front() else {
+            continue;
+        };
+        match next_cmd {
+            ViewerCommand::Stop => break,
+            ViewerCommand::Flush => runtime.handle_flush(),
+            ViewerCommand::Packet(packet) => {
+                struct PendingPacketGuard(Arc<SharedViewerCounters>);
+                impl Drop for PendingPacketGuard {
+                    fn drop(&mut self) {
+                        self.0.sub_pending_packets(1);
+                    }
+                }
+                let _pending_guard = PendingPacketGuard(Arc::clone(&runtime.counters));
+                if packet
+                    .header
+                    .frame_flags()
+                    .is_ok_and(FrameFlags::is_still_lossless_patch)
+                {
+                    runtime.handle_still_lossless_patch_packet(&packet);
+                    continue;
+                }
+                let pkt_codec = match packet.header.codec_kind() {
+                    Ok(kind) => kind,
+                    Err(err) => {
+                        runtime
+                            .counters
+                            .decode_errors
+                            .fetch_add(1, Ordering::Relaxed);
+                        warn!(
+                            frame_seq = packet.header.frame_seq,
+                            "丢弃未知编码类型帧：{err}"
+                        );
+                        runtime.idr_guard.mark_idr_needed(
+                            &runtime.needs_idr,
+                            &runtime.on_idr_needed,
+                            Instant::now(),
+                        );
+                        continue;
+                    }
+                };
+                let header_is_key = packet
+                    .header
+                    .frame_flags()
+                    .is_ok_and(FrameFlags::is_key_frame);
+
+                if matches!(
+                    runtime.ensure_matching_decoder(pkt_codec, header_is_key),
+                    CodecSwitchOutcome::BlockedForeignPacket
+                ) {
+                    continue;
+                }
+
+                let au_summary = runtime
+                    .param_cache
+                    .inspect_and_update(pkt_codec, &packet.payload);
+                let pkt_is_idr = au_summary.has_idr || header_is_key;
+                if pkt_is_idr {
+                    runtime.idr_guard.saw_idr_since_reset = true;
+                    runtime.idr_guard.orphan_none_streak = 0;
+                }
+
+                let decode_result = if let Some(pool) = &runtime.recycle_pool {
+                    let mut pooled = pool.acquire_reusable_len(0);
+                    runtime.decoder.decode_into(&packet, pooled.as_vec_mut())
+                } else {
+                    runtime.decoder.decode(&packet)
+                };
+                if let Some(reason) =
+                    runtime.evaluate_decode_result(decode_result, &packet, pkt_is_idr)
+                {
+                    runtime.clear_streaks();
+                    runtime.rebuild_same_codec_on_fault(reason, pkt_codec, &packet, pkt_is_idr);
+                }
+                if runtime.decoder.take_idr_request() {
+                    runtime.idr_guard.mark_idr_needed(
+                        &runtime.needs_idr,
+                        &runtime.on_idr_needed,
+                        Instant::now(),
+                    );
+                }
+                runtime.idr_guard.poll_periodic_retry(
+                    &runtime.needs_idr,
+                    &runtime.on_idr_needed,
+                    Instant::now(),
+                );
+            }
+        }
+    }
+    runtime
+        .counters
+        .pending_decode_packets
+        .store(0, Ordering::Release);
+    runtime.latest_slot.close();
+}

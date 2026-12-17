@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 128 128" role="img" aria-label="FullDesk White Gold">
+  <title>FullDesk White Gold</title>
+  <defs>
+    <linearGradient id="ceramic" x1="16" y1="0" x2="112" y2="128" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FFFFFF"/>
+      <stop offset=".55" stop-color="#F6F9FF"/>
+      <stop offset="1" stop-color="#E7EFFD"/>
+    </linearGradient>
+    <linearGradient id="navyF" x1="24" y1="24" x2="96" y2="108" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#192C5B"/>
+      <stop offset="1" stop-color="#0B1530"/>
+    </linearGradient>
+    <linearGradient id="sunRich" x1="76" y1="54" x2="106" y2="112" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FFE66D"/>
+      <stop offset=".5" stop-color="#FFBC2C"/>
+      <stop offset="1" stop-color="#F28C0F"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#ceramic)" stroke="#CBD8EE" stroke-width="2" d="M46 2H82C112.5 2 126 15.5 126 46V82C126 112.5 112.5 126 82 126H46C15.5 126 2 112.5 2 82V46C2 15.5 15.5 2 46 2Z"/>
+  <path fill="url(#navyF)" d="M24 104V40Q24 24 40 24H105L97 39Q94 45 87 45H48V56H71L63 71Q60 77 53 77H48V87Q48 95 41 99L27 106Q24 108 24 104Z"/>
+  <path fill="url(#sunRich)" stroke="#E07D05" stroke-width="0.9" stroke-linejoin="round" d="M78 59Q78 55 81 57L112 77Q116 80 111 81L98 83L106 97Q108 100 105 102L95 108Q92 110 90 107L82 93L75 103Q72 107 73 101Z"/>
+</svg>

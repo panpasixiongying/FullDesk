@@ -1,0 +1,581 @@
+//! 桌面内嵌被控端已授权控制消息副作用分发与 `SystemControlAck` 回执投递助手（`host_control` 子模块）。
+//!
+//! @author kongweiguang
+
+use std::sync::{Arc, atomic::AtomicU64, atomic::Ordering};
+
+use nndesk_application::{ControlMessage, SystemControlKind, ports::transport::PeerTransport};
+use nndesk_domain::AccessMode;
+use nndesk_transport::IrohPeerTransport;
+
+use super::{
+    ControlRxContext,
+    media_ops::{
+        spawn_hardware_codec_toggle_op, spawn_hot_profile_update_op, spawn_mic_passthrough_op,
+        spawn_rebind_virtual_mic_op, spawn_subscribe_display_op, spawn_unsubscribe_display_op,
+        spawn_voice_intercom_op,
+    },
+};
+use crate::{
+    host_control_os::{
+        spawn_bounded_system_ack_op, spawn_list_display_modes_op, spawn_list_installed_apps_op,
+        spawn_privacy_mode_op, spawn_request_input_elevation_op, spawn_set_display_mode_op,
+        spawn_set_display_scale_op,
+    },
+    host_ext_handlers::{
+        WebRtcOfferDeps, WebRtcSessionSlot, spawn_list_apps_catalog_v2_op,
+        spawn_mobile_viewport_fit_op,
+    },
+    viewer_pumps::LatestClipboardWriter,
+};
+
+static LAST_THUMBNAIL_CAPTURE_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_REMOTE_UI_TREE_MS: AtomicU64 = AtomicU64::new(0);
+
+/// 进程级最小间隔令牌：限制只读请求触发全屏 GDI 截图 / UI 树枚举的频率，避免对端刷请求拖垮被控端。
+fn accept_rate_limited(slot: &AtomicU64, min_interval_ms: u64) -> bool {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let prev = slot.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(prev) < min_interval_ms {
+        return false;
+    }
+    slot.compare_exchange(prev, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+        .is_ok()
+}
+
+/// 判断对端是否声明了 Fork Stream 能力位，决定响应走 `0x80` 流还是旧控制帧。
+fn peer_supports_fork_stream(ctx: &ControlRxContext) -> bool {
+    ctx.orchestrator
+        .peer_capabilities_ext(ctx.session_id)
+        .is_some_and(|ext| ext.feature_bits & nndesk_protocol::FEAT_FORK_STREAM != 0)
+}
+
+/// 优先通过 Fork Stream 发送可迁移响应；失败或对端不支持时回退旧控制通道。
+async fn send_feature_response(
+    peer: &Arc<IrohPeerTransport>,
+    slot: &WebRtcSessionSlot,
+    use_fork: bool,
+    message: ControlMessage,
+) {
+    if use_fork
+        && let Some(fork_message) = nndesk_protocol::ForkMessage::from_control(&message)
+        && let Ok(frame) = fork_message.to_frame()
+        && peer.send_fork_stream_frame(&frame).await.is_ok()
+    {
+        return;
+    }
+    let _ = slot.send_control_prefer_p2p(peer, &message).await;
+}
+
+/// 将被编排器拒绝或需要统一回执的 `ControlMessage` 映射到对应的 `SystemControlKind`。
+pub(super) fn system_control_kind_for(msg: &ControlMessage) -> Option<SystemControlKind> {
+    match msg {
+        ControlMessage::PrivacyScreen { .. } | ControlMessage::SetPrivacyMode { .. } => {
+            Some(SystemControlKind::PrivacyScreen)
+        }
+        ControlMessage::LockRemoteInput { .. } => Some(SystemControlKind::LockRemoteInput),
+        ControlMessage::MuteHostAudio { .. } => Some(SystemControlKind::MuteHostAudio),
+        ControlMessage::RequestVirtualDisplay { .. }
+        | ControlMessage::AttachVirtualDisplay { .. } => Some(SystemControlKind::VirtualDisplay),
+        ControlMessage::DetachVirtualDisplay { .. } => {
+            Some(SystemControlKind::DetachVirtualDisplay)
+        }
+        ControlMessage::RestoreDisplays => Some(SystemControlKind::RestoreDisplays),
+        ControlMessage::PowerAction(action) => Some(SystemControlKind::PowerAction(*action)),
+        ControlMessage::SetMicPassthrough { .. } => Some(SystemControlKind::MicPassthrough),
+        ControlMessage::SetVoiceIntercom { .. } => Some(SystemControlKind::VoiceIntercom),
+        ControlMessage::SetDisplayMode { .. } => Some(SystemControlKind::DisplayMode),
+        ControlMessage::SetDisplayScale { .. } | ControlMessage::SetDisplayDpiScale { .. } => {
+            Some(SystemControlKind::DisplayScale)
+        }
+        ControlMessage::LaunchRemoteApp { .. } => Some(SystemControlKind::LaunchApp),
+        ControlMessage::SetHardwareCodec { .. } => Some(SystemControlKind::HardwareCodec),
+        ControlMessage::RequestInputElevation => Some(SystemControlKind::EnableHostService),
+        _ => None,
+    }
+}
+
+/// 非阻塞有序入队 `ControlMessage::SystemControlAck`（WebRTC P2P 就绪时优先走 `nndesk-ctrl`，否则走 QUIC Plane 0），
+/// 杜绝 Plane 0 接收主循环背压死锁、状态边沿乱序与并发无界任务堆积。
+pub(crate) fn enqueue_system_control_ack(
+    peer: &IrohPeerTransport,
+    webrtc_slot: &WebRtcSessionSlot,
+    action: SystemControlKind,
+    accepted: bool,
+    detail: Option<String>,
+) {
+    let _ = webrtc_slot.try_enqueue_or_p2p(
+        peer,
+        ControlMessage::SystemControlAck {
+            action,
+            accepted,
+            detail,
+        },
+    );
+}
+
+/// 向主控端异步发送权威 `ControlMessage::SystemControlAck`（优先走活跃 WebRTC P2P `nndesk-ctrl`）。
+pub(crate) async fn send_system_control_ack(
+    peer: &IrohPeerTransport,
+    webrtc_slot: &WebRtcSessionSlot,
+    action: SystemControlKind,
+    accepted: bool,
+    detail: Option<String>,
+) {
+    let _ = webrtc_slot
+        .send_control_prefer_p2p(
+            peer,
+            &ControlMessage::SystemControlAck {
+                action,
+                accepted,
+                detail,
+            },
+        )
+        .await;
+}
+
+/// 分发通过编排器权限校验后的控制消息异步 OS/媒体副作用；所有耗时操作均下沉至独立后台任务以保持 Plane 0 零阻塞。
+/// 应用质量和窗口命令不得复用桌面媒体管线，仅共享剪贴板处理。
+pub(super) fn dispatch_authorized_side_effects(
+    ctx: &Arc<ControlRxContext>,
+    clip_writer: Option<&LatestClipboardWriter>,
+    msg: ControlMessage,
+) {
+    if let ControlMessage::GetAppIcons { paths } = msg {
+        crate::host_ext_handlers::spawn_icons(
+            ctx.peer_ctrl.clone(),
+            ctx.system_control.clone(),
+            paths,
+            ctx.cancel_ctrl.clone(),
+            ctx.webrtc_slot.clone(),
+        );
+        return;
+    }
+    if ctx.peer_ctrl.connection_purpose()
+        == nndesk_application::ports::transport::ConnectionPurpose::StandaloneApp
+        && !matches!(
+            msg,
+            ControlMessage::ClipboardUpdate(_) | ControlMessage::ClipboardVirtualFilesOffer { .. }
+        )
+    {
+        if let ControlMessage::UpdateProfile(profile) = &msg
+            && profile.validate().is_ok()
+        {
+            ctx.clipboard_sync
+                .store(profile.clipboard_sync, Ordering::SeqCst);
+            ctx.clip_gate.set_enabled(profile.clipboard_sync);
+            if !profile.clipboard_sync {
+                ctx.local_clip_shelf.clear_and_withdraw();
+                ctx.file_guard.clear_clipboard_offered_files();
+                ctx.vclip_mount.withdraw();
+                // 关闭剪贴板同步的会话不得继续持有剪贴板归属，否则同对端其它会话永远无法同步。
+                ctx.orchestrator.release_clipboard_owner_if(ctx.session_id);
+            }
+        }
+        if let Some(app) = &ctx.app {
+            app.submit(msg);
+        }
+        return;
+    }
+    if ctx.peer_ctrl.route_p2p_control(&msg) {
+        return;
+    }
+    match msg {
+        ControlMessage::RequestIdr { display_id, .. } => {
+            let hit_sub = ctx.subordinate_runners.request_idr_for(display_id);
+            let active_id = ctx.orchestrator.active_display_id(ctx.session_id);
+            if (!hit_sub || active_id == Some(display_id))
+                && let Some(runner) = ctx
+                    .runner_for_ctrl
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_ref()
+            {
+                runner.request_idr();
+            }
+        }
+        ControlMessage::UpdateProfile(profile) if !ctx.video_free && profile.validate().is_ok() => {
+            if !profile.clipboard_sync {
+                // 关闭剪贴板同步的会话不得继续持有剪贴板归属。
+                ctx.orchestrator.release_clipboard_owner_if(ctx.session_id);
+            }
+            spawn_hot_profile_update_op(Arc::clone(ctx), profile);
+        }
+        ControlMessage::SwitchDisplay { display_id } if !ctx.video_free => {
+            let c_switch = Arc::clone(ctx);
+            tokio::spawn(async move {
+                c_switch
+                    .subordinate_runners
+                    .unsubscribe_display(display_id)
+                    .await;
+                if let Some(runner) = c_switch
+                    .runner_for_ctrl
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_ref()
+                {
+                    let _ = runner.switch_display(display_id);
+                    runner.request_idr();
+                }
+            });
+        }
+        ControlMessage::SubscribeDisplay {
+            display_id,
+            profile,
+        } if !ctx.video_free => {
+            spawn_subscribe_display_op(Arc::clone(ctx), display_id, profile);
+        }
+        ControlMessage::UnsubscribeDisplay { display_id } => {
+            spawn_unsubscribe_display_op(Arc::clone(ctx), display_id);
+        }
+        ControlMessage::SetRestoreHostAudio {
+            restore_on_disconnect,
+        } if ctx.granted_mode == AccessMode::FullControl => {
+            ctx.power_guard
+                .set_restore_host_audio_on_disconnect(restore_on_disconnect);
+        }
+        ControlMessage::SelectAudioOutputDevice { device_id }
+            if ctx.granted_mode == AccessMode::FullControl =>
+        {
+            *ctx.selected_output_device
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = device_id;
+            ctx.audio_rebind_notify.notify_one();
+        }
+        ControlMessage::SelectAudioInputDevice { device_id }
+            if ctx.granted_mode == AccessMode::FullControl =>
+        {
+            *ctx.selected_input_device
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = device_id.clone();
+            if ctx.mic_passthrough_enabled.load(Ordering::SeqCst)
+                && !ctx.voice_intercom_enabled.load(Ordering::SeqCst)
+            {
+                spawn_rebind_virtual_mic_op(Arc::clone(ctx), device_id);
+            }
+        }
+        ControlMessage::SetHardwareCodec { enabled } if !ctx.video_free => {
+            spawn_hardware_codec_toggle_op(Arc::clone(ctx), enabled);
+        }
+        ControlMessage::SetMicPassthrough { enabled }
+            if ctx.granted_mode == AccessMode::FullControl =>
+        {
+            spawn_mic_passthrough_op(Arc::clone(ctx), enabled);
+        }
+        ControlMessage::SetVoiceIntercom { enabled }
+            if ctx.granted_mode == AccessMode::FullControl =>
+        {
+            spawn_voice_intercom_op(Arc::clone(ctx), enabled);
+        }
+        ControlMessage::ClipboardUpdate(payload)
+            if ctx.granted_mode == AccessMode::FullControl
+                && ctx.clipboard_sync.load(Ordering::Relaxed)
+                && ctx.orchestrator.owns_clipboard_sync(ctx.session_id) =>
+        {
+            ctx.vclip_mount.withdraw();
+            // 远端覆写了本机剪贴板：作废旧出站摘要，使本地重新复制回原内容能再次发送。
+            ctx.clipboard_outbound.invalidate();
+            if let Some(writer) = clip_writer {
+                writer.submit(payload);
+            }
+        }
+        ControlMessage::ClipboardVirtualFilesOffer {
+            withdrawn, entries, ..
+        } if ctx.granted_mode == AccessMode::FullControl
+            && ctx.clipboard_sync.load(Ordering::Relaxed)
+            && ctx.orchestrator.owns_clipboard_sync(ctx.session_id)
+            && (ctx.app.is_none()
+                || ctx
+                    .orchestrator
+                    .peer_capabilities_ext(ctx.session_id)
+                    .is_some_and(|caps| {
+                        caps.supports(nndesk_protocol::FEAT_BIDIR_VIRTUAL_FILE_TREE)
+                    })) =>
+        {
+            if withdrawn || entries.is_empty() {
+                ctx.vclip_mount.withdraw();
+            } else {
+                let weak_peer = Arc::downgrade(&ctx.peer_ctrl);
+                let provider: crate::viewer_virtual_files::TransportProviderFn =
+                    Arc::new(move || {
+                        weak_peer.upgrade().map(|peer| {
+                            Arc::new(crate::shared_peer::SharedPeerTransport::new(peer))
+                                as Arc<dyn nndesk_application::ports::transport::PeerTransport>
+                        })
+                    });
+                ctx.vclip_mount.mount_tree(
+                    tokio::runtime::Handle::current(),
+                    provider,
+                    &entries,
+                    ctx.system_clipboard.clone(),
+                );
+            }
+        }
+        ControlMessage::PowerAction(action) if ctx.granted_mode == AccessMode::FullControl => {
+            let sys = Arc::clone(&ctx.system_control);
+            spawn_bounded_system_ack_op(
+                Arc::clone(ctx),
+                SystemControlKind::PowerAction(action),
+                "执行远端电源或安全组合键",
+                move || sys.execute_power_action(action),
+                |_| {},
+            );
+        }
+        ControlMessage::LockRemoteInput { locked }
+            if ctx.granted_mode == AccessMode::FullControl =>
+        {
+            let sys = Arc::clone(&ctx.system_control);
+            spawn_bounded_system_ack_op(
+                Arc::clone(ctx),
+                SystemControlKind::LockRemoteInput,
+                "切换远端物理键鼠锁定状态",
+                move || sys.set_input_locked(locked),
+                move |guard| guard.mark_input_locked(locked),
+            );
+        }
+        ControlMessage::PrivacyScreen { enabled }
+            if ctx.granted_mode == AccessMode::FullControl =>
+        {
+            let sys = Arc::clone(&ctx.system_control);
+            spawn_bounded_system_ack_op(
+                Arc::clone(ctx),
+                SystemControlKind::PrivacyScreen,
+                "切换远端隐私防窥黑屏",
+                move || sys.set_privacy_screen(enabled),
+                move |guard| guard.mark_privacy_screen(enabled),
+            );
+        }
+        ControlMessage::SetPrivacyMode { mode } if ctx.granted_mode == AccessMode::FullControl => {
+            spawn_privacy_mode_op(Arc::clone(ctx), mode);
+        }
+        ControlMessage::MuteHostAudio { muted } if ctx.granted_mode == AccessMode::FullControl => {
+            let sys = Arc::clone(&ctx.system_control);
+            spawn_bounded_system_ack_op(
+                Arc::clone(ctx),
+                SystemControlKind::MuteHostAudio,
+                "切换被控端物理扬声器静音",
+                move || sys.set_host_audio_muted(muted),
+                move |guard| guard.set_host_audio_muted_state(muted),
+            );
+        }
+        ControlMessage::ListDisplayModes { display_id } => {
+            spawn_list_display_modes_op(Arc::clone(ctx), display_id);
+        }
+        ControlMessage::SetDisplayMode {
+            display_id,
+            width,
+            height,
+            refresh_hz,
+        } if ctx.granted_mode == AccessMode::FullControl => {
+            spawn_set_display_mode_op(Arc::clone(ctx), display_id, width, height, refresh_hz);
+        }
+        ControlMessage::SetDisplayScale {
+            display_id,
+            scale_percent,
+        }
+        | ControlMessage::SetDisplayDpiScale {
+            display_id,
+            scale_percent,
+        } if ctx.granted_mode == AccessMode::FullControl => {
+            spawn_set_display_scale_op(Arc::clone(ctx), display_id, scale_percent);
+        }
+        ControlMessage::ListInstalledApps => {
+            spawn_list_installed_apps_op(Arc::clone(ctx));
+        }
+        ControlMessage::ListAppsCatalogV2 => {
+            spawn_list_apps_catalog_v2_op(
+                Arc::clone(&ctx.peer_ctrl),
+                ctx.webrtc_slot.clone(),
+                Arc::clone(&ctx.system_control),
+                ctx.cancel_ctrl.clone(),
+            );
+        }
+        ControlMessage::ListStandaloneApps { request_id } => {
+            crate::host_ext_handlers::spawn_list_standalone_apps_op(
+                Arc::clone(&ctx.peer_ctrl),
+                ctx.webrtc_slot.clone(),
+                Arc::clone(&ctx.system_control),
+                ctx.cancel_ctrl.clone(),
+                request_id,
+                ctx.granted_mode == AccessMode::FullControl,
+            );
+        }
+        ControlMessage::PeerCapabilitiesExt { .. }
+            if ctx.video_free && !ctx.ext_replied.swap(true, Ordering::AcqRel) =>
+        {
+            let peer = Arc::clone(&ctx.peer_ctrl);
+            let slot = ctx.webrtc_slot.clone();
+            let reply = crate::host_net_diag::build_host_peer_capabilities_ext(
+                ctx.active_hw_encode.load(Ordering::Relaxed),
+                ctx.capture_backend,
+            );
+            tokio::spawn(async move {
+                let _ = slot.send_control_prefer_p2p(&peer, &reply).await;
+            });
+        }
+        ControlMessage::MobileViewportFitRequest { .. }
+            if ctx.granted_mode == AccessMode::FullControl =>
+        {
+            if let Some(params) = nndesk_protocol::MobileViewportFitParams::from_message(&msg) {
+                spawn_mobile_viewport_fit_op(
+                    Arc::clone(&ctx.peer_ctrl),
+                    ctx.webrtc_slot.clone(),
+                    Arc::clone(&ctx.system_control),
+                    ctx.power_guard.clone(),
+                    params,
+                    ctx.cancel_ctrl.clone(),
+                );
+            }
+        }
+        ControlMessage::WebRtcSignal { kind, payload, .. } => {
+            ctx.webrtc_slot.handle_signal(
+                kind,
+                payload,
+                WebRtcOfferDeps {
+                    peer: Arc::clone(&ctx.peer_ctrl),
+                    host_deps: ctx.deps.clone(),
+                    drop_target_resolver: ctx.drop_target_resolver.clone(),
+                    file_guard: Arc::clone(&ctx.file_guard),
+                    local_clip_shelf: Arc::clone(&ctx.local_clip_shelf),
+                    primary_runner: Arc::clone(&ctx.runner_for_ctrl),
+                    subordinate_runners: ctx.subordinate_runners.clone(),
+                    granted_mode: ctx.granted_mode,
+                    cancel: ctx.cancel_ctrl.clone(),
+                },
+            );
+        }
+        ControlMessage::LaunchRemoteApp {
+            name,
+            executable_path,
+            args,
+        } if ctx.granted_mode == AccessMode::FullControl => {
+            let sys = Arc::clone(&ctx.system_control);
+            spawn_bounded_system_ack_op(
+                Arc::clone(ctx),
+                SystemControlKind::LaunchApp,
+                "远程启动桌面应用",
+                move || sys.launch_remote_app(&name, &executable_path, &args),
+                |_| {},
+            );
+        }
+        ControlMessage::RequestInputElevation => {
+            if ctx.granted_mode == AccessMode::FullControl {
+                spawn_request_input_elevation_op(Arc::clone(ctx));
+            } else {
+                enqueue_system_control_ack(
+                    &ctx.peer_ctrl,
+                    &ctx.webrtc_slot,
+                    SystemControlKind::EnableHostService,
+                    false,
+                    Some("观看模式会话禁止请求启用被控端高权限系统服务".to_owned()),
+                );
+            }
+        }
+        ControlMessage::WhiteboardEvent(event) if ctx.granted_mode == AccessMode::FullControl => {
+            tracing::info!(session_id = %ctx.session_id, ?event, "桌面被控端收到并应用屏幕白板批注事件");
+            nndesk_infrastructure::HostWhiteboardOverlay::global().apply_event(event);
+        }
+        ControlMessage::ThumbnailRequest { width, .. }
+            if accept_rate_limited(&LAST_THUMBNAIL_CAPTURE_MS, 200) =>
+        {
+            let peer = Arc::clone(&ctx.peer_ctrl);
+            let slot = ctx.webrtc_slot.clone();
+            let use_fork = peer_supports_fork_stream(ctx);
+            let max_w = u32::from(width.clamp(160, 640));
+            tokio::spawn(async move {
+                let res = tokio::task::spawn_blocking(move || {
+                    nndesk_infrastructure::capture_local_screen_snapshot(max_w)
+                })
+                .await;
+                if let Ok(Ok((w, h, _dhash, Some(png_bytes)))) = res
+                    && png_bytes.len() <= nndesk_protocol::MAX_THUMBNAIL_BYTES
+                {
+                    let captured_at_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    let frame = ControlMessage::ThumbnailFrame {
+                        display_id: 0,
+                        width: w.min(u32::from(u16::MAX)) as u16,
+                        height: h.min(u32::from(u16::MAX)) as u16,
+                        png_bytes,
+                        captured_at_ms,
+                    };
+                    send_feature_response(&peer, &slot, use_fork, frame).await;
+                }
+            });
+        }
+        ControlMessage::RemotePrintRequest {
+            job_id,
+            file_name,
+            payload,
+            ..
+        } => {
+            let peer = Arc::clone(&ctx.peer_ctrl);
+            let slot = ctx.webrtc_slot.clone();
+            let granted = ctx.granted_mode;
+            let use_fork = peer_supports_fork_stream(ctx);
+            tokio::spawn(async move {
+                let (accepted, detail) = if granted != AccessMode::FullControl {
+                    (false, Some("观看模式禁止提交远程打印任务".to_owned()))
+                } else {
+                    let res = tokio::task::spawn_blocking(move || {
+                        let spool = std::env::temp_dir().join("nndesk-remote-print");
+                        let staged = nndesk_infrastructure::stage_remote_print_job(
+                            &spool, job_id, &file_name, &payload,
+                        )?;
+                        nndesk_infrastructure::dispatch_os_print(&staged)
+                    })
+                    .await;
+                    match res {
+                        Ok(Ok(msg)) => (true, Some(msg)),
+                        Ok(Err(err)) => (false, Some(err)),
+                        Err(err) => (false, Some(format!("远程打印任务异常：{err}"))),
+                    }
+                };
+                let ack = ControlMessage::RemotePrintAck {
+                    job_id,
+                    accepted,
+                    detail,
+                };
+                send_feature_response(&peer, &slot, use_fork, ack).await;
+            });
+        }
+        ControlMessage::UiTreeRequest {
+            request_id,
+            max_nodes,
+        } if accept_rate_limited(&LAST_REMOTE_UI_TREE_MS, 500) => {
+            let peer = Arc::clone(&ctx.peer_ctrl);
+            let slot = ctx.webrtc_slot.clone();
+            let use_fork = peer_supports_fork_stream(ctx);
+            let capped = max_nodes.clamp(1, 256);
+            tokio::spawn(async move {
+                let res = tokio::task::spawn_blocking(move || {
+                    let (window_title, screen_width, screen_height, nodes) =
+                        nndesk_infrastructure::inspect_foreground_ui_tree(capped);
+                    let nodes_json =
+                        serde_json::to_string(&nodes).unwrap_or_else(|_| "[]".to_owned());
+                    (window_title, screen_width, screen_height, nodes_json)
+                })
+                .await;
+                if let Ok((window_title, screen_width, screen_height, mut nodes_json)) = res {
+                    if nodes_json.len() > nndesk_protocol::MAX_UI_TREE_JSON_BYTES {
+                        nodes_json = "[]".to_owned();
+                    }
+                    let resp = ControlMessage::UiTreeResponse {
+                        request_id,
+                        window_title: window_title.chars().take(128).collect(),
+                        screen_width,
+                        screen_height,
+                        nodes_json,
+                    };
+                    send_feature_response(&peer, &slot, use_fork, resp).await;
+                }
+            });
+        }
+        _ => {}
+    }
+}

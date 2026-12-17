@@ -1,0 +1,531 @@
+//! 被控端单会话 Plane 0 非阻塞控制消息接收与分发执行器。
+//!
+//! @author kongweiguang
+
+#[path = "host_control_dispatch.rs"]
+mod dispatch;
+#[path = "host_control_guard.rs"]
+mod guard_ops;
+#[path = "host_control_media.rs"]
+pub(crate) mod media_ops;
+
+use dispatch::{dispatch_authorized_side_effects, system_control_kind_for};
+pub(crate) use dispatch::{enqueue_system_control_ack, send_system_control_ack};
+
+pub use guard_ops::HostPowerSessionGuard;
+use guard_ops::try_intercept_blocking_display_msg;
+pub(crate) use guard_ops::{
+    build_clamped_stream_profile, enforce_software_codec_clamp, restore_power_guard_bounded,
+};
+pub use media_ops::{
+    cleanup_voice_state_on_disconnect, format_voice_intercom_opened_detail,
+    open_paired_virtual_mic_with,
+};
+
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use crossbeam_channel::Receiver;
+use nndesk_application::{
+    CodecCapabilities, ControlMessage, HostSessionOrchestrator, ShutdownDeadline,
+    SystemControlKind,
+    ports::{
+        media::{AudioPlayer, CursorInfo, EncodedFrame, EncoderConfig, InputInjector},
+        system::{ClipboardPort, HostPowerControlPort},
+        transport::PeerTransport,
+    },
+    tools::VirtualClipboardShelf,
+};
+use nndesk_domain::{AccessMode, ChromaSubsampling, ColorDepth, SessionId, VideoCodecKind};
+use nndesk_media::HostMediaRunner;
+use nndesk_transport::{AbrController, IrohPeerTransport};
+use tokio::{
+    sync::{Mutex as AsyncMutex, Notify, mpsc},
+    task::JoinHandle,
+};
+use tokio_util::sync::CancellationToken;
+use tracing::debug;
+
+use crate::{
+    host_bulk::DropTargetDirResolver,
+    host_ext_handlers::WebRtcSessionSlot,
+    host_net_diag::{DiagProbeReplyArgs, reply_diag_probe_request},
+    host_pumps::subordinate::SubordinateDisplayMap,
+    host_service::HostRuntimeDeps,
+    shared_peer::now_unix_us,
+    viewer_pumps::{LatestClipboardWriter, barrier_clipboard_before_paste},
+};
+
+/// Plane 0 控制流接收泵构造参数。
+pub(crate) struct ControlRxArgs {
+    pub app: Option<crate::host_pumps::app::AppPump>,
+    pub deps: HostRuntimeDeps,
+    pub peer_ctrl: Arc<IrohPeerTransport>,
+    pub webrtc_slot: WebRtcSessionSlot,
+    pub webrtc_ctrl_rx: mpsc::Receiver<ControlMessage>,
+    pub drop_target_resolver: Option<DropTargetDirResolver>,
+    pub file_guard: Arc<nndesk_infrastructure::HostFileAccessGuard>,
+    pub local_clip_shelf: Arc<VirtualClipboardShelf>,
+    pub vclip_mount: Arc<crate::virtual_clip_bridge::DesktopVirtualClipboardMount>,
+    pub ext_replied: AtomicBool,
+    pub orchestrator: Arc<HostSessionOrchestrator>,
+    pub clipboard: Option<Arc<dyn ClipboardPort>>,
+    pub system_clipboard: Option<Arc<nndesk_infrastructure::SystemClipboardPort>>,
+    pub system_control: Arc<dyn HostPowerControlPort>,
+    pub power_guard: HostPowerSessionGuard,
+    pub runner_for_ctrl: Arc<Mutex<Option<HostMediaRunner>>>,
+    pub subordinate_runners: SubordinateDisplayMap,
+    pub encoded_rx_slot: Arc<Mutex<Receiver<EncodedFrame>>>,
+    pub cursor_rx_slot: Arc<Mutex<Receiver<CursorInfo>>>,
+    pub injector_for_ctrl: Arc<Mutex<Box<dyn InputInjector>>>,
+    pub abr_for_ctrl: Arc<Mutex<AbrController>>,
+    pub cfg_for_ctrl: Arc<Mutex<EncoderConfig>>,
+    pub active_codec: Arc<Mutex<VideoCodecKind>>,
+    pub active_hw_encode: Arc<AtomicBool>,
+    pub capture_backend: &'static str,
+    pub audio_enabled: Arc<AtomicBool>,
+    pub selected_output_device: Arc<Mutex<Option<String>>>,
+    pub selected_input_device: Arc<Mutex<Option<String>>>,
+    pub preferred_virtual_mic: Arc<std::sync::RwLock<Option<String>>>,
+    pub audio_rebind_notify: Arc<Notify>,
+    pub clipboard_sync: Arc<AtomicBool>,
+    /// 出站剪贴板摘要去重代次：远端写入本机剪贴板后必须作废旧摘要。
+    pub clipboard_outbound: nndesk_infrastructure::ClipboardOutboundGuard,
+    pub(crate) clip_gate: Arc<crate::host_pumps::clip_bulk::ClipGate>,
+    pub mic_passthrough_enabled: Arc<AtomicBool>,
+    pub voice_intercom_enabled: Arc<AtomicBool>,
+    pub mic_player: Arc<Mutex<Option<Box<dyn AudioPlayer>>>>,
+    pub peer_capabilities: CodecCapabilities,
+    pub session_id: SessionId,
+    pub granted_mode: AccessMode,
+    pub video_free: bool,
+    pub cancel_ctrl: CancellationToken,
+    pub reclaim_notify: CancellationToken,
+    pub voice_op_lock: Arc<AsyncMutex<()>>,
+    pub input_uipi_blocked: Arc<AtomicBool>,
+    pub elevation_in_progress: Arc<AtomicBool>,
+    pub uu_engine: nndesk_domain::UuEngineConfig,
+    pub window_cmd_tx: Option<crossbeam_channel::Sender<crate::runtime::WindowCommand>>,
+    pub service_adopt_patch_builder: Option<crate::host_service::ServiceAdoptPatchBuilder>,
+}
+
+/// 供非阻塞 Plane 0 循环与独立有界 OS/媒体后台任务共享的控制上下文。
+pub(crate) struct ControlRxContext {
+    pub app: Option<crate::host_pumps::app::AppPump>,
+    pub deps: HostRuntimeDeps,
+    pub peer_ctrl: Arc<IrohPeerTransport>,
+    pub webrtc_slot: WebRtcSessionSlot,
+    pub drop_target_resolver: Option<DropTargetDirResolver>,
+    pub file_guard: Arc<nndesk_infrastructure::HostFileAccessGuard>,
+    pub local_clip_shelf: Arc<VirtualClipboardShelf>,
+    pub vclip_mount: Arc<crate::virtual_clip_bridge::DesktopVirtualClipboardMount>,
+    pub ext_replied: AtomicBool,
+    pub orchestrator: Arc<HostSessionOrchestrator>,
+    pub clipboard: Option<Arc<dyn ClipboardPort>>,
+    pub system_clipboard: Option<Arc<nndesk_infrastructure::SystemClipboardPort>>,
+    pub system_control: Arc<dyn HostPowerControlPort>,
+    pub power_guard: HostPowerSessionGuard,
+    pub runner_for_ctrl: Arc<Mutex<Option<HostMediaRunner>>>,
+    pub subordinate_runners: SubordinateDisplayMap,
+    pub encoded_rx_slot: Arc<Mutex<Receiver<EncodedFrame>>>,
+    pub cursor_rx_slot: Arc<Mutex<Receiver<CursorInfo>>>,
+    pub injector_for_ctrl: Arc<Mutex<Box<dyn InputInjector>>>,
+    pub abr_for_ctrl: Arc<Mutex<AbrController>>,
+    pub cfg_for_ctrl: Arc<Mutex<EncoderConfig>>,
+    pub active_codec: Arc<Mutex<VideoCodecKind>>,
+    pub active_hw_encode: Arc<AtomicBool>,
+    pub capture_backend: &'static str,
+    pub prefer_hardware_codec: Arc<AtomicBool>,
+    pub saved_hw_format: Mutex<Option<(VideoCodecKind, ChromaSubsampling, ColorDepth)>>,
+    pub audio_enabled: Arc<AtomicBool>,
+    pub selected_output_device: Arc<Mutex<Option<String>>>,
+    pub selected_input_device: Arc<Mutex<Option<String>>>,
+    pub preferred_virtual_mic: Arc<std::sync::RwLock<Option<String>>>,
+    pub audio_rebind_notify: Arc<Notify>,
+    pub clipboard_sync: Arc<AtomicBool>,
+    /// 出站剪贴板摘要去重代次：远端写入本机剪贴板后必须作废旧摘要。
+    pub clipboard_outbound: nndesk_infrastructure::ClipboardOutboundGuard,
+    pub(crate) clip_gate: Arc<crate::host_pumps::clip_bulk::ClipGate>,
+    pub mic_passthrough_enabled: Arc<AtomicBool>,
+    pub voice_intercom_enabled: Arc<AtomicBool>,
+    pub mic_player: Arc<Mutex<Option<Box<dyn AudioPlayer>>>>,
+    pub peer_capabilities: CodecCapabilities,
+    pub session_id: SessionId,
+    pub granted_mode: AccessMode,
+    pub video_free: bool,
+    pub cancel_ctrl: CancellationToken,
+    pub reclaim_notify: CancellationToken,
+    pub display_op_lock: AsyncMutex<()>,
+    pub runner_op_lock: AsyncMutex<()>,
+    pub voice_op_lock: Arc<AsyncMutex<()>>,
+    pub input_uipi_blocked: Arc<AtomicBool>,
+    pub elevation_in_progress: Arc<AtomicBool>,
+    pub uu_engine: nndesk_domain::UuEngineConfig,
+    pub window_cmd_tx: Option<crossbeam_channel::Sender<crate::runtime::WindowCommand>>,
+    pub service_adopt_patch_builder: Option<crate::host_service::ServiceAdoptPatchBuilder>,
+}
+
+impl From<ControlRxArgs> for ControlRxContext {
+    fn from(args: ControlRxArgs) -> Self {
+        let prefer_hw = args.deps.prefer_hardware_encoder;
+        if !prefer_hw {
+            let _ = args
+                .orchestrator
+                .set_session_hardware_codec(args.session_id, false);
+        }
+        Self {
+            deps: args.deps,
+            peer_ctrl: args.peer_ctrl,
+            webrtc_slot: args.webrtc_slot,
+            drop_target_resolver: args.drop_target_resolver,
+            file_guard: args.file_guard,
+            local_clip_shelf: args.local_clip_shelf,
+            vclip_mount: args.vclip_mount,
+            ext_replied: args.ext_replied,
+            orchestrator: args.orchestrator,
+            clipboard: args.clipboard,
+            system_clipboard: args.system_clipboard,
+            system_control: args.system_control,
+            power_guard: args.power_guard,
+            runner_for_ctrl: args.runner_for_ctrl,
+            subordinate_runners: args.subordinate_runners,
+            encoded_rx_slot: args.encoded_rx_slot,
+            cursor_rx_slot: args.cursor_rx_slot,
+            injector_for_ctrl: args.injector_for_ctrl,
+            abr_for_ctrl: args.abr_for_ctrl,
+            cfg_for_ctrl: args.cfg_for_ctrl,
+            active_codec: args.active_codec,
+            active_hw_encode: args.active_hw_encode,
+            capture_backend: args.capture_backend,
+            prefer_hardware_codec: Arc::new(AtomicBool::new(prefer_hw)),
+            saved_hw_format: Mutex::new(None),
+            audio_enabled: args.audio_enabled,
+            selected_output_device: args.selected_output_device,
+            selected_input_device: args.selected_input_device,
+            preferred_virtual_mic: args.preferred_virtual_mic,
+            audio_rebind_notify: args.audio_rebind_notify,
+            clipboard_sync: args.clipboard_sync,
+            clipboard_outbound: args.clipboard_outbound,
+            clip_gate: args.clip_gate,
+            mic_passthrough_enabled: args.mic_passthrough_enabled,
+            voice_intercom_enabled: args.voice_intercom_enabled,
+            mic_player: args.mic_player,
+            peer_capabilities: args.peer_capabilities,
+            session_id: args.session_id,
+            granted_mode: args.granted_mode,
+            video_free: args.video_free,
+            app: args.app,
+            cancel_ctrl: args.cancel_ctrl,
+            reclaim_notify: args.reclaim_notify,
+            display_op_lock: AsyncMutex::new(()),
+            runner_op_lock: AsyncMutex::new(()),
+            voice_op_lock: args.voice_op_lock,
+            input_uipi_blocked: args.input_uipi_blocked,
+            elevation_in_progress: args.elevation_in_progress,
+            uu_engine: args.uu_engine,
+            window_cmd_tx: args.window_cmd_tx,
+            service_adopt_patch_builder: args.service_adopt_patch_builder,
+        }
+    }
+}
+
+/// 被控端在注入键盘输入前等待刚提交的剪贴板写入落盘的有界预算，避免 `Ctrl+V` 抢在异步写盘前执行。
+const HOST_CLIPBOARD_BEFORE_INPUT_WAIT: Duration = Duration::from_millis(300);
+
+/// 仅按键按下与文本注入需要与剪贴板同步保序；按键释放不等待，避免修饰键迟释卡键。
+fn is_keyboard_injection_message(msg: &ControlMessage) -> bool {
+    matches!(
+        msg,
+        ControlMessage::InputReliable(
+            nndesk_protocol::ReliableInputEvent::Key {
+                state: nndesk_protocol::KeyState::Pressed,
+                ..
+            } | nndesk_protocol::ReliableInputEvent::UnicodeText { .. }
+        ) | ControlMessage::AppWindowInput {
+            event: nndesk_protocol::AppWindowInputEvent::Key {
+                state: nndesk_protocol::KeyState::Pressed,
+                ..
+            } | nndesk_protocol::AppWindowInputEvent::Text { .. },
+            ..
+        }
+    )
+}
+
+/// 生成单会话 Plane 0 非阻塞控制消息接收任务。
+/// 在显示操作快速路径前按握手用途过滤，避免绕过应用层权限。
+pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
+    let mut webrtc_ctrl_rx = std::mem::replace(&mut args.webrtc_ctrl_rx, mpsc::channel(1).1);
+    let ctx = Arc::new(ControlRxContext::from(args));
+    tokio::spawn(async move {
+        let mut clip_writer = if ctx.app.is_none() {
+            ctx.clipboard.clone().map(|clip| {
+                let token = ctx.cancel_ctrl.child_token();
+                let writer = LatestClipboardWriter::default();
+                let handle = writer.spawn_worker(clip, token.clone());
+                (writer, handle, token)
+            })
+        } else {
+            None
+        };
+        // 独立单所有权 QUIC Plane 0 读取任务：将非取消安全的 `recv_control()` (`read_exact`) 隔离出 `select!`，
+        // 防止 WebRTC 控制帧到达打断半帧读取而永久破坏 QUIC 流帧边界。
+        let (quic_ctrl_tx, mut quic_ctrl_rx) = mpsc::channel::<ControlMessage>(256);
+        let peer_quic_reader = Arc::clone(&ctx.peer_ctrl);
+        let quic_reader_task = tokio::spawn(async move {
+            while let Ok(Some(msg)) = peer_quic_reader.recv_control().await {
+                if quic_ctrl_tx.send(msg).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let (fork_ctrl_tx, mut fork_ctrl_rx) = mpsc::channel::<ControlMessage>(64);
+        let peer_fork_reader = Arc::clone(&ctx.peer_ctrl);
+        let fork_reader_task = tokio::spawn(async move {
+            while let Ok(Some(frame)) = peer_fork_reader.recv_fork_stream_frame().await {
+                let Ok(message) = nndesk_protocol::ForkMessage::from_frame(&frame) else {
+                    continue;
+                };
+                if fork_ctrl_tx.send(message.into_control()).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let mut handled_closing = false;
+        let mut webrtc_open = true;
+        let mut fork_open = true;
+        loop {
+            let msg = tokio::select! {
+                _ = ctx.cancel_ctrl.cancelled() => break,
+                maybe_p2p = webrtc_ctrl_rx.recv(), if webrtc_open => match maybe_p2p {
+                    Some(ControlMessage::P2pUpgradeSignal(_)) => continue,
+                    Some(msg) => msg,
+                    None => {
+                        webrtc_open = false;
+                        continue;
+                    }
+                },
+                received = fork_ctrl_rx.recv(), if fork_open => match received {
+                    Some(msg) => msg,
+                    None => {
+                        fork_open = false;
+                        continue;
+                    }
+                },
+                received = quic_ctrl_rx.recv() => match received {
+                    Some(msg) => msg,
+                    None => break,
+                }
+            };
+
+            if !ctx.peer_ctrl.connection_purpose().allows_host_control(&msg) {
+                continue;
+            }
+            if let ControlMessage::Ping { seq, client_ts_us } = msg {
+                let _ = ctx.webrtc_slot.try_enqueue_or_p2p(
+                    &ctx.peer_ctrl,
+                    ControlMessage::Pong {
+                        seq,
+                        client_ts_us,
+                        host_rx_us: now_unix_us(),
+                    },
+                );
+                continue;
+            }
+            if let ControlMessage::DiagProbeRequest {
+                probe_id,
+                client_send_us,
+                echo_bytes,
+                ..
+            } = msg
+            {
+                reply_diag_probe_request(
+                    &ctx.peer_ctrl,
+                    Some(&ctx.webrtc_slot),
+                    DiagProbeReplyArgs {
+                        probe_id,
+                        client_send_us,
+                        echo_bytes,
+                        hw_encode: ctx.active_hw_encode.load(Ordering::Relaxed),
+                        capture_backend: ctx.capture_backend,
+                        missing_permissions: ctx.system_control.capabilities().missing_permissions,
+                    },
+                );
+                continue;
+            }
+
+            if try_intercept_blocking_display_msg(&ctx, &msg) {
+                continue;
+            }
+
+            let closing = matches!(msg, ControlMessage::SessionClosing { .. });
+            // 主控端 `Ctrl+V` 前抢发的 ClipboardUpdate 与后续按键位于同一 FIFO 控制流，这里只需等异步
+            // 剪贴板写入落盘即可以严格先后次序注入粘贴，而同流 Ping/Pong 等其他消息仍保持零阻塞。
+            if ctx.granted_mode == AccessMode::FullControl
+                && is_keyboard_injection_message(&msg)
+                && let Some((writer, _, _)) = clip_writer.as_ref()
+                && !barrier_clipboard_before_paste(
+                    writer,
+                    &ctx.cancel_ctrl,
+                    HOST_CLIPBOARD_BEFORE_INPUT_WAIT,
+                    "desktop-host",
+                )
+                .await
+            {
+                // 会话已取消：断开后绝不允许任何迟到按键被注入。
+                break;
+            }
+            let is_interactive_input_msg = matches!(
+                msg,
+                ControlMessage::InputReliable(ref ev)
+                    if !matches!(ev, nndesk_protocol::ReliableInputEvent::ReleaseAllModifiers)
+            );
+            let handle_res = {
+                let mut inj = ctx
+                    .injector_for_ctrl
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                ctx.orchestrator
+                    .handle_control_message(ctx.session_id, &msg, &mut **inj)
+            };
+            match handle_res {
+                Ok(()) => {
+                    if is_interactive_input_msg
+                        && ctx.input_uipi_blocked.swap(false, Ordering::AcqRel)
+                    {
+                        enqueue_system_control_ack(
+                            &ctx.peer_ctrl,
+                            &ctx.webrtc_slot,
+                            SystemControlKind::InputElevationRequired,
+                            true,
+                            None,
+                        );
+                    }
+                    if ctx.app.is_some() && matches!(&msg, ControlMessage::ClipboardUpdate(_)) {
+                        let epoch = ctx.clip_gate.token();
+                        if clip_writer
+                            .as_ref()
+                            .is_some_and(|(_, _, token)| token.is_cancelled())
+                            && let Some((_, handle, _)) = clip_writer.take()
+                        {
+                            handle.abort();
+                        }
+                        if clip_writer.is_none()
+                            && let (Some(token), Some(clip)) = (epoch, ctx.clipboard.clone())
+                        {
+                            let writer = LatestClipboardWriter::default();
+                            let handle = writer.spawn_worker(clip, token.clone());
+                            clip_writer = Some((writer, handle, token));
+                        }
+                    }
+                    dispatch_authorized_side_effects(
+                        &ctx,
+                        clip_writer.as_ref().map(|(w, _, _)| w),
+                        msg,
+                    );
+                }
+                Err(err) => {
+                    debug!(session_id = %ctx.session_id, "处理控制消息被拒绝或失败：{err}");
+                    if is_interactive_input_msg
+                        && ctx.granted_mode == AccessMode::FullControl
+                        && matches!(err, nndesk_application::AppError::PermissionDenied(_))
+                        && !ctx.input_uipi_blocked.swap(true, Ordering::AcqRel)
+                    {
+                        enqueue_system_control_ack(
+                            &ctx.peer_ctrl,
+                            &ctx.webrtc_slot,
+                            SystemControlKind::InputElevationRequired,
+                            false,
+                            Some(err.to_string()),
+                        );
+                    } else if matches!(msg, ControlMessage::MobileViewportFitRequest { .. }) {
+                        let _ = ctx.webrtc_slot.try_enqueue_or_p2p(
+                            &ctx.peer_ctrl,
+                            ControlMessage::MobileViewportFitAck {
+                                active: false,
+                                user_overridden: false,
+                                detail: Some(err.to_string()),
+                            },
+                        );
+                    } else if let Some(action) = system_control_kind_for(&msg) {
+                        enqueue_system_control_ack(
+                            &ctx.peer_ctrl,
+                            &ctx.webrtc_slot,
+                            action,
+                            false,
+                            Some(err.to_string()),
+                        );
+                    }
+                }
+            }
+            if closing {
+                handled_closing = true;
+                break;
+            }
+        }
+        quic_reader_task.abort();
+        fork_reader_task.abort();
+        if let Some((_, handle, token)) = clip_writer {
+            token.cancel();
+            handle.abort();
+        }
+        if let Some(app) = &ctx.app {
+            if tokio::time::timeout(std::time::Duration::from_secs(2), app.shutdown())
+                .await
+                .is_err()
+            {
+                tracing::warn!("关闭单应用会话超时");
+            }
+            if let Err(error) = ctx
+                .orchestrator
+                .disconnect_session(
+                    ctx.session_id,
+                    "app control ended",
+                    ShutdownDeadline::from_timeout(Duration::from_secs(2)),
+                )
+                .await
+            {
+                tracing::warn!(%error,"关闭应用连接失败");
+            }
+            ctx.reclaim_notify.cancel();
+            return;
+        }
+        ctx.vclip_mount.withdraw();
+        ctx.local_clip_shelf.clear_and_withdraw();
+        nndesk_infrastructure::HostWhiteboardOverlay::global().clear_and_hide();
+
+        cleanup_voice_state_on_disconnect(
+            &ctx.cancel_ctrl,
+            &ctx.voice_op_lock,
+            &ctx.mic_passthrough_enabled,
+            &ctx.voice_intercom_enabled,
+            &ctx.mic_player,
+            ctx.deps.audio_endpoint.as_ref(),
+        )
+        .await;
+
+        if !handled_closing && ctx.granted_mode == AccessMode::FullControl {
+            let mut inj = ctx
+                .injector_for_ctrl
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let _ = inj.release_all_modifiers();
+        }
+        let _ = ctx
+            .orchestrator
+            .disconnect_session(
+                ctx.session_id,
+                "control channel ended",
+                ShutdownDeadline::from_timeout(Duration::from_secs(2)),
+            )
+            .await;
+        restore_power_guard_bounded(ctx.power_guard.clone(), handled_closing).await;
+        // 严格在 `disconnect_session` 与 `restore_power_guard_bounded(handled_closing)` 按序完成后再唤醒回收器，
+        // 彻底根除 `RunningHostSession::shutdown` 抢跑消费 `viewport_fit_touched` / `display_mode_modified` 的竞态。
+        ctx.reclaim_notify.cancel();
+    })
+}

@@ -1,0 +1,14 @@
+[package]
+name = "fulldesk-mobile-cdylib"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.98"
+license = "GPL-3.0-or-later"
+description = "Android/iOS cdylib wrapper exporting libfulldesk_mobile_ffi.so JNI symbols."
+
+[lib]
+name = "fulldesk_mobile_ffi"
+crate-type = ["cdylib"]
+
+[dependencies]
+fulldesk-mobile-ffi = { path = ".." }

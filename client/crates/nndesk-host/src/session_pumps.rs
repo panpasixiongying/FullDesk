@@ -1,0 +1,497 @@
+//! 无头被控端单会话四平面任务泵总装入口。
+//!
+//! @author kongweiguang
+
+#[path = "session_standalone_app.rs"]
+pub(crate) mod app;
+#[path = "standalone_clipboard_bulk.rs"]
+pub(crate) mod clip_bulk;
+#[path = "session_pumps_fatal.rs"]
+mod fatal;
+#[path = "session_pumps_media.rs"]
+mod media;
+#[path = "session_pumps_running.rs"]
+mod running;
+#[path = "session_pumps_subordinate.rs"]
+pub(crate) mod subordinate;
+
+pub(crate) use fatal::spawn_host_media_fatal_watcher;
+use media::{
+    AbrTaskArgs, TopologyDriftSync, spawn_abr_task, spawn_audio_tx_task, spawn_cursor_shape_tx_task,
+};
+pub use media::{build_negotiated_abr_controller, build_negotiated_stream_profile};
+pub(crate) use media::{
+    spawn_runner_bridges, start_host_media_runner, start_host_media_runner_with_meta,
+};
+pub use running::RunningHostSession;
+pub(crate) use subordinate::{SubscribeDisplayRequest, SyncSubordinatesRequest};
+
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use nndesk_application::{
+    AppError, AudioEndpointPort, ControlMessage, FileTransferService, HostSessionOrchestrator,
+    HostSessionRecord,
+    ports::{
+        media::{AudioPlayer, DisplayInfo, EncoderConfig, InputInjector, ScreenCapturer},
+        system::HostPowerControlPort,
+        transport::PeerTransport,
+    },
+    tools::VirtualClipboardShelf,
+};
+use nndesk_domain::{AccessMode, StreamProfile, UuEngineConfig};
+use nndesk_infrastructure::SystemClipboardPort;
+use nndesk_media::{FrameBufferPool, HostMediaConfig};
+use nndesk_transport::{AbrConfig, AbrController, IrohPeerTransport, initial_bitrate_for_path};
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
+use tokio_util::sync::CancellationToken;
+
+use subordinate::{
+    DatagramRxArgs, NoopInputInjector, SubordinateDisplayMap, spawn_datagram_rx_task,
+};
+
+use crate::{
+    bulk_handler::{BulkRxDeps, spawn_bulk_rx_task},
+    host_ext_handlers::WebRtcSessionSlot,
+    host_net_diag::{
+        build_host_peer_capabilities_ext, default_platform_capture_backend_label,
+        warm_local_net_env_async,
+    },
+    session_control::{
+        ClipboardTxArgs, ControlRxArgs, SessionControlState, enforce_software_codec_clamp,
+        spawn_clipboard_tx_task, spawn_control_rx_task,
+    },
+    session_vclip_bridge::HostVirtualClipboardMount,
+    terminal_ipc::RemoteTerminalBackend,
+};
+
+/// 允许测试注入观测型屏幕采集器工厂。
+pub type CapturerFactoryFn =
+    Arc<dyn Fn(u16, FrameBufferPool) -> Result<Box<dyn ScreenCapturer>, AppError> + Send + Sync>;
+
+/// 允许测试注入观测型输入注入器工厂。
+pub type InjectorFactoryFn =
+    Arc<dyn Fn(Vec<DisplayInfo>) -> Result<Box<dyn InputInjector>, AppError> + Send + Sync>;
+
+/// 单会话四平面媒体与控制泵共享依赖上下文。
+#[derive(Clone)]
+pub struct SessionPumpDeps {
+    pub config_root: Option<PathBuf>,
+    pub is_system_service: bool,
+    pub viewport_fit: Option<Arc<nndesk_infrastructure::HostViewportFitController>>,
+    pub orchestrator: Arc<HostSessionOrchestrator>,
+    pub file_transfer: Arc<FileTransferService>,
+    pub clipboard: Option<Arc<SystemClipboardPort>>,
+    pub system_control: Arc<dyn HostPowerControlPort>,
+    pub audio_endpoint: Option<Arc<dyn AudioEndpointPort>>,
+    pub preferred_virtual_mic: Arc<std::sync::RwLock<Option<String>>>,
+    pub terminal_backend: RemoteTerminalBackend,
+    pub default_profile: StreamProfile,
+    pub displays: Vec<DisplayInfo>,
+    pub displays_override: Option<Vec<DisplayInfo>>,
+    pub download_dir: PathBuf,
+    pub allow_file_transfer: bool,
+    pub prefer_hardware_encoder: bool,
+    pub prefer_vram_zero_copy: bool,
+    pub enable_audio_capture: bool,
+    pub capturer_factory: CapturerFactoryFn,
+    pub injector_factory: InjectorFactoryFn,
+}
+
+/// 为通过鉴权的单条入站连接拉起受管任务（自动识别 `supported_codecs.is_empty()` 免视频轻量会话）。
+/// 主副屏共用连接配置并由共享预算分配器驱动；应用连接不隐式拉起桌面视频、全局输入或批量工具。
+pub async fn spawn_session_pumps(
+    deps: &SessionPumpDeps,
+    parent_cancel: &CancellationToken,
+    mut record: HostSessionRecord,
+    peer: Arc<IrohPeerTransport>,
+) -> Result<RunningHostSession, AppError> {
+    let session_cancel = parent_cancel.child_token();
+    warm_local_net_env_async(&tokio::runtime::Handle::current());
+    let standalone = record.connection_purpose
+        == nndesk_application::ports::transport::ConnectionPurpose::StandaloneApp;
+    let interactive = record.owns_interactive_slot();
+    let video_free = !record.is_desktop_video_session();
+    if interactive && !deps.prefer_hardware_encoder {
+        let _ = deps
+            .orchestrator
+            .set_session_hardware_codec(record.session_id, false);
+        let n = &mut record.negotiated;
+        let before = (n.selected_codec, n.chroma, n.color_depth);
+        enforce_software_codec_clamp(n, false);
+        if (n.selected_codec, n.chroma, n.color_depth) != before {
+            let _ = peer
+                .send_control(&ControlMessage::NegotiateStream(record.negotiated.clone()))
+                .await;
+        }
+    }
+    let negotiated_profile =
+        build_negotiated_stream_profile(&deps.default_profile, &record.negotiated)
+            .with_resolution_adapted_bitrate(record.negotiated.width, record.negotiated.height);
+    let st = peer.stats();
+    let path_kbps = initial_bitrate_for_path(&negotiated_profile, st.path_kind, st.rtt_ms);
+    let mut abr_cfg = AbrConfig::from_profile(&negotiated_profile);
+    let initial_bitrate_kbps = path_kbps
+        .clamp(abr_cfg.min_bitrate_kbps, abr_cfg.max_bitrate_kbps);
+    abr_cfg.initial_bitrate_kbps = initial_bitrate_kbps;
+
+    let enc_cfg = EncoderConfig {
+        width: record.negotiated.width,
+        height: record.negotiated.height,
+        target_fps: record.negotiated.target_fps,
+        bitrate_kbps: initial_bitrate_kbps,
+        chroma: record.negotiated.chroma,
+        color_depth: record.negotiated.color_depth,
+        intra_refresh: true,
+    };
+    let uu_cfg = UuEngineConfig::balanced();
+
+    let (cursor_tx, cursor_rx) = mpsc::channel(16);
+    let initial_bridge_cancel = session_cancel.child_token();
+    let (webrtc_slot, webrtc_ctrl_rx, webrtc_dgram_rx) = WebRtcSessionSlot::new();
+    let media_runner = Arc::new(Mutex::new(None));
+    let active_enc_cfg = Arc::new(Mutex::new(enc_cfg.clone()));
+    let mut subordinate_runners = SubordinateDisplayMap::new(
+        Arc::clone(&media_runner),
+        Arc::clone(&active_enc_cfg),
+        uu_cfg.clone(),
+    );
+    subordinate_runners.attach_webrtc_bridge_slot(webrtc_slot.bridge_arc());
+    let mut tasks = Vec::new();
+
+    let (injector, initial_hw_encode, capture_backend) = if video_free {
+        (
+            Arc::new(Mutex::new(
+                Box::new(NoopInputInjector) as Box<dyn InputInjector>
+            )),
+            deps.prefer_hardware_encoder,
+            default_platform_capture_backend_label(),
+        )
+    } else {
+        let pool = FrameBufferPool::new(4, nndesk_media::DEFAULT_FRAME_POOL_MAX_BYTES);
+        let peer_supports_full_range = deps
+            .orchestrator
+            .peer_capabilities_ext(record.session_id)
+            .is_some_and(|ext| ext.supports(nndesk_protocol::FEAT_FORK_FULL_RANGE_COLOR));
+        let media_config = HostMediaConfig {
+            initial_display_id: record.negotiated.display_id,
+            target_fps: record.negotiated.target_fps,
+            capture_timeout_ms: 16,
+            encoded_queue_depth: 4,
+            cursor_queue_depth: 16,
+            ..HostMediaConfig::default()
+        }
+        .with_uu_engine(uu_cfg.clone())
+        .with_initial_encoder_config(enc_cfg.clone())
+        .with_peer_supports_444(record.peer_capabilities.supports_yuv444)
+        .with_full_range_color(peer_supports_full_range)
+        .with_office_quality_priority(negotiated_profile.prefers_office_quality_tier())
+        .with_backpressure_token(peer.video_send_backpressure_token(record.negotiated.display_id));
+        let started = start_host_media_runner_with_meta(
+            deps,
+            record.negotiated.selected_codec,
+            enc_cfg.clone(),
+            media_config,
+            pool,
+            &record.peer_capabilities,
+        )
+        .await?;
+        started.runner.request_idr();
+        tasks.push(spawn_host_media_fatal_watcher(
+            started.runner.fatal_exit_receiver(),
+            Arc::clone(&peer),
+            Arc::clone(&deps.orchestrator),
+            record.session_id,
+            session_cancel.clone(),
+        ));
+        let (video_bridge, cursor_bridge) = spawn_runner_bridges(
+            &started.runner,
+            Arc::clone(&peer),
+            subordinate_runners.clone(),
+            cursor_tx.clone(),
+            initial_bridge_cancel.clone(),
+        );
+        tasks.push(video_bridge);
+        tasks.push(cursor_bridge);
+        let mut injector = (deps.injector_factory)(deps.displays.clone())?;
+        injector.set_input_owner_session(record.session_id, record.session_generation);
+        let inj = Arc::new(Mutex::new(injector));
+        *media_runner.lock().unwrap_or_else(|p| p.into_inner()) = Some(started.runner);
+        (inj, started.hw_encode, started.capture_backend)
+    };
+
+    let active_hw_encode = Arc::new(AtomicBool::new(initial_hw_encode));
+    let push_initial_ext = interactive
+        || deps
+            .orchestrator
+            .peer_capabilities_ext(record.session_id)
+            .is_some();
+    if push_initial_ext {
+        let _ = peer
+            .send_control(&build_host_peer_capabilities_ext(
+                initial_hw_encode,
+                capture_backend,
+            ))
+            .await;
+    }
+
+    if !video_free {
+        let primary_idr = Arc::clone(&media_runner);
+        let sub_idr = subordinate_runners.clone();
+        peer.set_on_display_idr_needed(Arc::new(move |display_id| {
+            if !sub_idr.request_idr_for(display_id)
+                && let Some(r) = primary_idr
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_ref()
+            {
+                r.request_idr();
+            }
+        }));
+    }
+
+    let runner_bridge_cancel = Arc::new(Mutex::new(initial_bridge_cancel));
+    peer.set_uu_engine_config(uu_cfg.clone());
+    let abr = Arc::new(Mutex::new(
+        AbrController::new(abr_cfg.clone()).with_uu_engine(uu_cfg.clone()),
+    ));
+    let clipboard_sync_enabled = Arc::new(AtomicBool::new(
+        interactive && record.initial_profile.clipboard_sync,
+    ));
+    let audio_enabled = Arc::new(AtomicBool::new(
+        !video_free && record.negotiated.audio_enabled && deps.enable_audio_capture,
+    ));
+    let selected_output_device = Arc::new(Mutex::new(None::<String>));
+    let selected_input_device = Arc::new(Mutex::new(None::<String>));
+    let audio_notify = Arc::new(Notify::new());
+    let mut inherit_viewport_fit = false;
+    if !video_free
+        && record.granted_mode == AccessMode::FullControl
+        && let Some(ref vf) = deps.viewport_fit
+    {
+        let _ = vf.on_session_reconnected();
+        inherit_viewport_fit = vf.active_record_count() > 0;
+    }
+    let control_state = Arc::new(
+        SessionControlState::new(deps.prefer_hardware_encoder)
+            .with_viewport_fit(deps.viewport_fit.clone()),
+    );
+    if inherit_viewport_fit {
+        control_state
+            .viewport_fit_touched
+            .store(true, Ordering::SeqCst);
+    }
+    let file_guard = crate::host_file_security::build_headless_file_access_guard(
+        deps.config_root.as_deref(),
+        &deps.download_dir,
+        deps.is_system_service,
+        record.auth_method,
+        deps.allow_file_transfer,
+    );
+    let mic_passthrough_enabled = Arc::new(AtomicBool::new(false));
+    let voice_intercom_enabled = Arc::new(AtomicBool::new(false));
+    let mic_player: Arc<Mutex<Option<Box<dyn AudioPlayer>>>> = Arc::new(Mutex::new(None));
+    let active_codec = Arc::new(Mutex::new(record.negotiated.selected_codec));
+
+    if !video_free {
+        tasks.push(spawn_cursor_shape_tx_task(
+            Arc::clone(&peer),
+            webrtc_slot.clone(),
+            cursor_rx,
+            session_cancel.clone(),
+        ));
+    }
+
+    let voice_op_lock = Arc::new(AsyncMutex::new(()));
+    let input_uipi_blocked = Arc::new(AtomicBool::new(false));
+    let virtual_clip_shelf = Arc::new(VirtualClipboardShelf::new());
+    // 出站去重与入站覆写共享同一代次：远端写入本机剪贴板后必须作废旧出站摘要。
+    let clipboard_outbound = nndesk_infrastructure::ClipboardOutboundGuard::new();
+    let clip_gate = Arc::new(clip_bulk::ClipGate::new(
+        clipboard_sync_enabled.load(Ordering::SeqCst),
+    ));
+    let vclip_mount = Arc::new(HostVirtualClipboardMount::new(deps.clipboard.clone()));
+    let reclaim_notify = CancellationToken::new();
+    let app = standalone.then(|| {
+        let shelf = virtual_clip_shelf.clone();
+        let mount = vclip_mount.clone();
+        app::AppPump::start(app::Start {
+            peer: peer.clone(),
+            record: record.clone(),
+            orchestrator: Arc::clone(&deps.orchestrator),
+            system: deps.system_control.clone(),
+            viewport: deps.viewport_fit.clone(),
+            hardware: deps.prefer_hardware_encoder,
+            vram: deps.prefer_vram_zero_copy,
+            config: enc_cfg,
+            abr: abr_cfg,
+            cancel: session_cancel.clone(),
+            withdraw: Box::new(move || {
+                mount.withdraw();
+                shelf.clear_and_withdraw();
+            }),
+        })
+    });
+    tasks.push(spawn_control_rx_task(ControlRxArgs {
+        app: app.clone(),
+        deps: deps.clone(),
+        peer: Arc::clone(&peer),
+        webrtc_slot: webrtc_slot.clone(),
+        webrtc_ctrl_rx,
+        file_guard: Arc::clone(&file_guard),
+        virtual_clip_shelf: Arc::clone(&virtual_clip_shelf),
+        vclip_mount: Arc::clone(&vclip_mount),
+        ext_replied: AtomicBool::new(push_initial_ext),
+        orchestrator: Arc::clone(&deps.orchestrator),
+        clipboard: deps.clipboard.clone(),
+        clipboard_sync_enabled: Arc::clone(&clipboard_sync_enabled),
+        clipboard_outbound: clipboard_outbound.clone(),
+        clip_gate: Arc::clone(&clip_gate),
+        audio_enabled: Arc::clone(&audio_enabled),
+        selected_output_device: Arc::clone(&selected_output_device),
+        selected_input_device,
+        audio_notify: Arc::clone(&audio_notify),
+        mic_passthrough_enabled: Arc::clone(&mic_passthrough_enabled),
+        voice_intercom_enabled: Arc::clone(&voice_intercom_enabled),
+        mic_player: Arc::clone(&mic_player),
+        voice_op_lock: Arc::clone(&voice_op_lock),
+        input_uipi_blocked: Arc::clone(&input_uipi_blocked),
+        control_state: Arc::clone(&control_state),
+        system_control: deps.system_control.clone(),
+        media_runner: Arc::clone(&media_runner),
+        subordinate_runners: subordinate_runners.clone(),
+        runner_bridge_cancel,
+        cursor_tx,
+        injector: Arc::clone(&injector),
+        abr: Arc::clone(&abr),
+        active_enc_cfg: Arc::clone(&active_enc_cfg),
+        active_codec,
+        active_hw_encode: Arc::clone(&active_hw_encode),
+        capture_backend,
+        peer_capabilities: record.peer_capabilities,
+        session_id: record.session_id,
+        granted_mode: record.granted_mode,
+        video_free,
+        cancel: session_cancel.clone(),
+        reclaim_notify: reclaim_notify.clone(),
+        uu_engine: uu_cfg.clone(),
+    }));
+
+    if interactive
+        && record.granted_mode == AccessMode::FullControl
+        && let Some(clip) = &deps.clipboard
+    {
+        tasks.push(spawn_clipboard_tx_task(ClipboardTxArgs {
+            peer: Arc::clone(&peer),
+            webrtc_slot: webrtc_slot.clone(),
+            file_guard: Arc::clone(&file_guard),
+            virtual_clip_shelf: Arc::clone(&virtual_clip_shelf),
+            orchestrator: Arc::clone(&deps.orchestrator),
+            session_id: record.session_id,
+            allow_file_transfer: deps.allow_file_transfer,
+            clipboard: Arc::clone(clip),
+            clipboard_sync_enabled: Arc::clone(&clipboard_sync_enabled),
+            clipboard_outbound,
+            clip_gate: standalone.then(|| Arc::clone(&clip_gate)),
+            cancel: session_cancel.clone(),
+        }));
+    }
+
+    if standalone {
+        tasks.push(clip_bulk::spawn_clipboard_bulk(
+            Arc::clone(&peer),
+            Arc::clone(&deps.file_transfer),
+            Arc::clone(&virtual_clip_shelf),
+            Arc::clone(&clip_gate),
+            session_cancel.clone(),
+        ));
+    }
+
+    if !standalone {
+        tasks.push(spawn_datagram_rx_task(DatagramRxArgs {
+            peer: Arc::clone(&peer),
+            webrtc_slot: webrtc_slot.clone(),
+            webrtc_dgram_rx,
+            injector: Arc::clone(&injector),
+            media_runner: Arc::clone(&media_runner),
+            mic_passthrough_enabled: Arc::clone(&mic_passthrough_enabled),
+            voice_intercom_enabled: Arc::clone(&voice_intercom_enabled),
+            mic_player: Arc::clone(&mic_player),
+            input_uipi_blocked: Arc::clone(&input_uipi_blocked),
+            granted_mode: record.granted_mode,
+            orchestrator: Arc::clone(&deps.orchestrator),
+            session_id: record.session_id,
+            cancel: session_cancel.clone(),
+        }));
+
+        tasks.push(spawn_bulk_rx_task(BulkRxDeps {
+            peer: Arc::clone(&peer),
+            file_transfer: Arc::clone(&deps.file_transfer),
+            download_dir: deps.download_dir.clone(),
+            file_guard: Some(file_guard),
+            virtual_clip_shelf: Some(Arc::clone(&virtual_clip_shelf)),
+            terminal_backend: deps.terminal_backend.clone(),
+            granted_mode: record.granted_mode,
+            allow_file_transfer: deps.allow_file_transfer,
+            cancel: session_cancel.clone(),
+        }));
+    }
+
+    if !video_free {
+        tasks.push(spawn_abr_task(AbrTaskArgs {
+            peer: Arc::clone(&peer),
+            webrtc_slot: webrtc_slot.clone(),
+            streams: subordinate_runners.clone(),
+            media_runner: Arc::clone(&media_runner),
+            abr: Arc::clone(&abr),
+            active_enc_cfg: Arc::clone(&active_enc_cfg),
+            drift_sync: TopologyDriftSync {
+                session_id: record.session_id,
+                orchestrator: Arc::clone(&deps.orchestrator),
+                injector: Arc::clone(&injector),
+                allow_live_enumerate: deps.displays_override.is_none(),
+            },
+            cancel: session_cancel.clone(),
+        }));
+
+        if deps.enable_audio_capture {
+            tasks.push(spawn_audio_tx_task(
+                Arc::clone(&peer),
+                webrtc_slot.clone(),
+                audio_enabled,
+                selected_output_device,
+                audio_notify,
+                session_cancel.clone(),
+            ));
+        }
+    }
+
+    Ok(RunningHostSession {
+        app,
+        interactive,
+        session_id: record.session_id,
+        peer,
+        webrtc_slot,
+        granted_mode: record.granted_mode,
+        cancel: session_cancel,
+        reclaim_notify,
+        media_runner,
+        subordinate_runners,
+        injector,
+        system_control: Arc::clone(&deps.system_control),
+        audio_endpoint: deps.audio_endpoint.clone(),
+        control_state,
+        virtual_clip_shelf,
+        vclip_mount,
+        mic_passthrough_enabled,
+        voice_intercom_enabled,
+        mic_player,
+        voice_op_lock,
+        tasks,
+    })
+}

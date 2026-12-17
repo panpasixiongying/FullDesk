@@ -1,0 +1,90 @@
+//! 桌面端首选虚拟显示器与虚拟麦克风驱动偏好原子持久化、归一化与旧版 JSON 向后兼容外置集成测试。
+//!
+//! @author kongweiguang
+
+use nndesk_desktop::desktop_prefs::DesktopPrefsManager;
+use nndesk_ui::{FullscreenExitShortcut, UiExtraPreferences};
+
+/// 验证首选驱动偏好可跨重载持久化、自动将 `"auto"` 与空白归一化为 `None`，且兼容缺失新字段的旧版 `ui_preferences.json`。
+#[test]
+fn desktop_prefs_persists_normalizes_and_migrates_driver_preferences() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // 1. 模拟旧版 ui_preferences.json（无 preferred_virtual_* 字段）平滑反序列化为 None（自动选择）
+    let legacy_json = r#"{
+        "prevent_sleep": false,
+        "clipboard_assist_auto_detect": true,
+        "allow_same_account_control": true,
+        "assist_auth_mode": "pin_only",
+        "allow_assist_file_transfer": true,
+        "mac_win": "command",
+        "mac_alt": "option",
+        "mac_ctrl": "control",
+        "server_url": ""
+    }"#;
+    std::fs::write(dir.path().join("ui_preferences.json"), legacy_json).expect("write legacy");
+    let migrated = DesktopPrefsManager::load_with_isolation(dir.path(), true).ui_preferences();
+    assert_eq!(migrated.preferred_virtual_display_driver, None);
+    assert_eq!(migrated.preferred_virtual_audio_driver, None);
+    assert!(
+        migrated.hardware_codec_enabled,
+        "旧版 ui_preferences.json 缺失 hardware_codec_enabled 时应平滑默认开启"
+    );
+    assert!(
+        !migrated.keep_virtual_displays_on_disconnect,
+        "旧版 ui_preferences.json 缺失 keep_virtual_displays_on_disconnect 时应平滑默认关闭"
+    );
+    assert_eq!(
+        migrated.fullscreen_exit_shortcut,
+        FullscreenExitShortcut::EscDoubleTap,
+        "旧版 ui_preferences.json 缺失 fullscreen_exit_shortcut 时应平滑回退为默认双击 Esc"
+    );
+
+    // 2. 保存显式首选虚拟屏与虚拟声卡偏好并重载校验
+    let mgr = DesktopPrefsManager::load_with_isolation(dir.path(), true);
+    let prefs = UiExtraPreferences {
+        preferred_virtual_display_driver: Some("parsec_vdd".to_owned()),
+        preferred_virtual_audio_driver: Some("{td-c}".to_owned()),
+        ..Default::default()
+    };
+    mgr.save_ui_preferences(prefs).expect("save prefs ok");
+
+    let reloaded = DesktopPrefsManager::load_with_isolation(dir.path(), true).ui_preferences();
+    assert_eq!(
+        reloaded.preferred_virtual_display_driver.as_deref(),
+        Some("parsec_vdd")
+    );
+    assert_eq!(
+        reloaded.preferred_virtual_audio_driver.as_deref(),
+        Some("{td-c}")
+    );
+
+    // 3. 保存 "auto" 与空白字符串自动归一化为 None（自动选择）
+    let auto_prefs = UiExtraPreferences {
+        preferred_virtual_display_driver: Some("auto".to_owned()),
+        preferred_virtual_audio_driver: Some("   ".to_owned()),
+        ..reloaded
+    };
+    mgr.save_ui_preferences(auto_prefs)
+        .expect("save auto prefs ok");
+    let reloaded_auto = DesktopPrefsManager::load_with_isolation(dir.path(), true).ui_preferences();
+    assert_eq!(reloaded_auto.preferred_virtual_display_driver, None);
+    assert_eq!(reloaded_auto.preferred_virtual_audio_driver, None);
+
+    // 4. 保存 hardware_codec_enabled = false 与 keep_virtual_displays_on_disconnect = true 并重载验证不回退
+    let sw_only_prefs = UiExtraPreferences {
+        hardware_codec_enabled: false,
+        keep_virtual_displays_on_disconnect: true,
+        fullscreen_exit_shortcut: FullscreenExitShortcut::EscSingle,
+        ..reloaded_auto
+    };
+    mgr.save_ui_preferences(sw_only_prefs)
+        .expect("save hardware_codec_enabled = false");
+    let reloaded_sw = DesktopPrefsManager::load_with_isolation(dir.path(), true).ui_preferences();
+    assert!(!reloaded_sw.hardware_codec_enabled);
+    assert!(reloaded_sw.keep_virtual_displays_on_disconnect);
+    assert_eq!(
+        reloaded_sw.fullscreen_exit_shortcut,
+        FullscreenExitShortcut::EscSingle
+    );
+}

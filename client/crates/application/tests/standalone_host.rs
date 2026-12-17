@@ -1,0 +1,637 @@
+//! @author kongweiguang
+
+use nndesk_application::{
+    ControlMessage as Message, DiscoveredWindow as Window, DiscoveredWindowKind as Kind,
+    DiscoveredWindowRect as Rect, NativeWindowHandle, WindowInstanceToken,
+    host::standalone_app::{
+        LAUNCH_TIMEOUT_MS, LaunchBook, LaunchPermit, MAX_LIVE_APP_STREAMS, PointerCoalescer,
+        ReattachContinuity, WindowSession,
+    },
+};
+use nndesk_protocol::{
+    AppLaunchStatus as Launch, AppWindowPauseReason as Pause, RemoteAppWindowState as State,
+};
+
+#[path = "suites/standalone_cycles.rs"]
+mod cycles;
+
+/// 编号故意不同于原生句柄，锁定会话映射语义。
+fn window(id: u64) -> Window {
+    let rect = Rect {
+        x: -800,
+        y: 20,
+        width: 701,
+        height: 501,
+    };
+    Window {
+        window_id: id,
+        parent_window_id: None,
+        token: WindowInstanceToken {
+            handle: NativeWindowHandle(1000 + id),
+            pid: 30,
+            process_create_time_100ns: 20,
+            class_name: "App".into(),
+        },
+        app_id: "app".into(),
+        title: id.to_string(),
+        kind: Kind::Main,
+        rect,
+        client_rect: rect,
+        dpi_scale_percent: 125,
+        minimized: false,
+        maximized: false,
+        focused: false,
+        z_order: 0,
+    }
+}
+
+/// 快速拖动只允许最终尺寸通过控制队列，不把预览写入宿主账本。
+#[test]
+fn resize_coalesces_to_commit() {
+    let forwarded = (1..=200)
+        .map(|width| Message::AppWindowCommand {
+            window_id: 7,
+            generation: 3,
+            command: nndesk_protocol::RemoteAppWindowCommand::Resize {
+                width,
+                height: 600,
+                commit: width == 200,
+            },
+        })
+        .filter(|message| !nndesk_application::host::standalone_app::resize_preview(message))
+        .collect::<Vec<_>>();
+    assert!(matches!(
+        forwarded.as_slice(),
+        [Message::AppWindowCommand {
+            command: nndesk_protocol::RemoteAppWindowCommand::Resize {
+                width: 200,
+                commit: true,
+                ..
+            },
+            ..
+        }]
+    ));
+}
+
+/// WGC 与外框不一致时重新分槽，但点击坐标系必须保持不变。
+#[test]
+fn capture_surface_is_not_the_click_rect() {
+    let mut session = WindowSession::default();
+    session.reconcile([window(1)]);
+    session.surface_changed(1, 720, 510);
+    let messages = session.reconcile([window(1)]);
+    assert!(matches!(
+        messages[1],
+        Message::AppWindowStreamBound {
+            width: 720,
+            height: 510,
+            stream_slot: 2,
+            ..
+        }
+    ));
+    assert_eq!(session.bound(1, 2, 2).unwrap().rect.width, 701);
+    assert!(session.reconcile([window(1)]).is_empty());
+}
+
+/// 取消一个等待者不撤销启动许可，不影响另一个等待者。
+#[test]
+fn launch_once_cancel_one_and_timeout() {
+    let mut book = LaunchBook::default();
+    assert!(book.begin(1, "app", None, false, 0));
+    assert!(!book.begin(1, "app", None, false, 0));
+    assert!(!book.begin(2, "app", None, false, 0));
+    assert!(matches!(
+        book.cancel(1),
+        Some(Message::AppLaunchResult {
+            status: Launch::Cancelled,
+            ..
+        })
+    ));
+    assert!(!book.begin(3, "app", None, false, 100));
+    assert!(book.poll("app", &[], LAUNCH_TIMEOUT_MS - 1).is_empty());
+    assert!(matches!(
+        book.poll("app", &[], LAUNCH_TIMEOUT_MS).as_slice(),
+        [Message::AppLaunchResult {
+            request_id: 2,
+            status: Launch::Failed,
+            ..
+        }]
+    ));
+    assert!(matches!(
+        book.poll("app", &[window(1)], LAUNCH_TIMEOUT_MS + 1)
+            .as_slice(),
+        [Message::AppLaunchResult {
+            request_id: 3,
+            status: Launch::StartedAndAttached,
+            ..
+        }]
+    ));
+    assert!(!book.begin(1, "app", None, false, 20000));
+}
+
+/// 选择必须来自已验证快照，线缆传入真实 HWND 也不能直接附着。
+#[test]
+fn single_multiple_and_explicit_attach() {
+    let mut book = LaunchBook::default();
+    let windows = [window(1), window(2)];
+    assert!(!book.begin(1, "app", None, true, 0));
+    assert!(matches!(
+        book.poll("app", &windows[..1], 1).as_slice(),
+        [Message::AppLaunchResult {
+            status: Launch::Attached,
+            ..
+        }]
+    ));
+    assert!(!book.begin(2, "app", None, true, 0));
+    assert!(
+        matches!(book.poll("app",&windows,1).as_slice(),[Message::AppLaunchResult{status:Launch::MultipleCandidates,windows,..}] if windows.len()==2)
+    );
+    assert!(!book.begin(3, "app", Some(2), true, 0));
+    assert!(
+        matches!(book.poll("app",&windows,1).as_slice(),[Message::AppLaunchResult{status:Launch::Attached,windows,..}] if windows[0].window_id==2)
+    );
+    assert!(!book.begin(4, "app", Some(1002), false, 0));
+    assert!(matches!(
+        book.poll("app", &windows, 1).as_slice(),
+        [Message::AppLaunchResult {
+            status: Launch::Rejected,
+            ..
+        }]
+    ));
+}
+
+/// 候选对话框仍依赖连接，选择、取消或超时后才能释放等待状态。
+#[test]
+fn candidate_selection_keeps_connection_until_resolved() {
+    let mut book = LaunchBook::default();
+    book.begin(1, "app", None, true, 0);
+    book.poll("app", &[window(1), window(2)], 1);
+    assert!(book.has_waiters());
+    book.begin(2, "app", Some(2), true, 2);
+    book.poll("app", &[window(1), window(2)], 2);
+    assert!(!book.has_waiters());
+    book.begin(3, "app", None, true, 3);
+    book.poll("app", &[window(1), window(2)], 4);
+    assert!(book.cancel(3).is_some());
+    assert!(!book.has_waiters());
+    book.begin(4, "app", None, true, 5);
+    book.poll("app", &[window(1), window(2)], 6);
+    book.poll("app", &[], LAUNCH_TIMEOUT_MS + 6);
+    assert!(!book.has_waiters());
+}
+
+/// 临近启动超时才发现候选时，选择窗口仍需完整的独立等待时间。
+#[test]
+fn late_candidates_receive_full_selection_timeout() {
+    let mut book = LaunchBook::default();
+    let discovered = LAUNCH_TIMEOUT_MS - 1;
+    book.begin(1, "app", None, true, 0);
+    assert!(matches!(
+        book.poll("app", &[window(1), window(2)], discovered)
+            .as_slice(),
+        [Message::AppLaunchResult {
+            status: Launch::MultipleCandidates,
+            ..
+        }]
+    ));
+    book.poll("app", &[], LAUNCH_TIMEOUT_MS);
+    assert!(book.has_waiters());
+    book.poll("app", &[], discovered + LAUNCH_TIMEOUT_MS - 1);
+    assert!(book.has_waiters());
+    book.poll("app", &[], discovered + LAUNCH_TIMEOUT_MS);
+    assert!(!book.has_waiters());
+}
+
+/// 恢复已存在的视频流必须换槽，避免客户端丢弃旧票据后永远等待首帧。
+#[test]
+fn focus_rebinds_existing_stream() {
+    let mut session = WindowSession::default();
+    session.reconcile([window(1)]);
+    session.focus(1);
+    let messages = session.reconcile([window(1)]);
+    assert!(messages.iter().any(|message| matches!(
+        message,
+        Message::AppWindowStreamBound {
+            window_id: 1,
+            stream_slot: 2,
+            generation: 2,
+            ..
+        }
+    )));
+    assert!(session.bound(1, 1, 1).is_none());
+}
+
+/// 明确启动失败后重新允许发起新请求，避免永久卡死同一应用。
+#[test]
+fn failed_launch_releases_launch_permit() {
+    let mut book = LaunchBook::default();
+    assert!(book.begin(10, "editor", None, false, 0));
+    assert!(matches!(
+        book.launch_failed(10),
+        Some(Message::AppLaunchResult {
+            request_id: 10,
+            status: Launch::Failed,
+            ..
+        })
+    ));
+    assert!(book.begin(11, "editor", None, false, 10));
+}
+
+/// 取消与启动以同一个原子状态竞争，成功取消的工作绝不能再调用系统启动器。
+#[test]
+fn cancellation_and_launch_claim_are_exclusive() {
+    let cancelled = LaunchPermit::default();
+    assert!(cancelled.cancel());
+    assert!(!cancelled.claim());
+    let launched = LaunchPermit::default();
+    assert!(launched.claim());
+    assert!(!launched.cancel());
+    assert!(!launched.claim());
+}
+
+/// 仅应用连接可以接收重连附着，桌面连接不能借新消息越过用途隔离。
+#[test]
+fn reattach_is_restricted_to_app_connection() {
+    use nndesk_application::ports::transport::ConnectionPurpose;
+    let request = Message::AppReattach {
+        request_id: 5,
+        app_id: "editor".into(),
+        executable_path: "editor.exe".into(),
+    };
+    assert!(ConnectionPurpose::StandaloneApp.allows_host_control(&request));
+    assert!(!ConnectionPurpose::Desktop.allows_host_control(&request));
+}
+
+/// 无连续性证明的新连接不能隐式选择实例；即使只发现一窗也必须由用户重新选择。
+#[test]
+fn reconnect_does_not_implicitly_choose_an_instance() {
+    let mut book = LaunchBook::default();
+    book.begin_reattach(17, "app", 0);
+    assert!(matches!(book.poll("app", &[window(1)], 1).as_slice(),
+        [Message::AppLaunchResult { status: Launch::MultipleCandidates, windows, .. }] if windows.len() == 1));
+}
+
+/// 已有同级原生令牌证明连续性时直接恢复原窗口，不进入选择器。
+#[test]
+fn verified_reattach_resumes_previous_window_without_picker() {
+    let mut book = LaunchBook::default();
+    let target = window(2);
+    book.begin_reattach_with_continuity(
+        21,
+        "app",
+        0,
+        ReattachContinuity {
+            previous_token: Some(target.token.clone()),
+            previous_tokens: vec![target.token.clone()],
+            single_instance: false,
+        },
+    );
+    assert!(matches!(
+        book.poll("app", &[window(1), target], 1).as_slice(),
+        [Message::AppLaunchResult { status: Launch::Attached, windows, .. }]
+            if windows.len() == 1 && windows[0].window_id == 2
+    ));
+    assert!(book.take_reattach_attachment(21));
+}
+
+/// 唯一已验证实例且无竞争候选时，有连续性标记的重连自动恢复单窗。
+#[test]
+fn verified_single_instance_reattach_resumes_single_candidate() {
+    let mut book = LaunchBook::default();
+    book.begin_reattach_with_continuity(
+        22,
+        "app",
+        0,
+        ReattachContinuity {
+            previous_token: None,
+            previous_tokens: Vec::new(),
+            single_instance: true,
+        },
+    );
+    assert!(matches!(
+        book.poll("app", &[window(1)], 1).as_slice(),
+        [Message::AppLaunchResult { status: Launch::Attached, windows, .. }]
+            if windows.len() == 1 && windows[0].window_id == 1
+    ));
+}
+
+/// 多候选存在歧义时即使单实例标记也必须由用户显式选窗。
+#[test]
+fn ambiguous_reattach_still_requires_picker() {
+    let mut book = LaunchBook::default();
+    book.begin_reattach_with_continuity(
+        23,
+        "app",
+        0,
+        ReattachContinuity {
+            previous_token: None,
+            previous_tokens: Vec::new(),
+            single_instance: true,
+        },
+    );
+    assert!(matches!(
+        book.poll("app", &[window(1), window(2)], 1).as_slice(),
+        [Message::AppLaunchResult { status: Launch::MultipleCandidates, windows, .. }]
+            if windows.len() == 2
+    ));
+}
+
+/// 已记住上次附着令牌但它已失效且只剩一个无关窗口时，绝不能当成“同应用仍在运行”自动接管。
+///
+/// 这是发布审计 P1-08 的根因场景：A 窗已关闭、无关的 B 窗幸存，单候选数量不足以证明连续性。
+#[test]
+fn mismatched_remembered_token_requires_explicit_picker() {
+    let mut book = LaunchBook::default();
+    let closed = window(2);
+    book.begin_reattach_with_continuity(
+        24,
+        "app",
+        0,
+        ReattachContinuity {
+            previous_token: Some(closed.token.clone()),
+            previous_tokens: vec![closed.token.clone()],
+            single_instance: true,
+        },
+    );
+    assert!(matches!(
+        book.poll("app", &[window(9)], 1).as_slice(),
+        [Message::AppLaunchResult { status: Launch::MultipleCandidates, windows, .. }]
+            if windows.len() == 1 && windows[0].window_id == 9
+    ));
+    assert!(!book.take_reattach_attachment(24));
+}
+
+/// 指针移动按绑定合并为最新位置，点击与键盘事件保留有序可靠通道语义。
+#[test]
+fn pointer_flood_coalesces_per_binding_without_dropping_clicks() {
+    let mut coalescer = PointerCoalescer::default();
+    for step in 0..500u16 {
+        let pointer = Message::AppWindowInput {
+            window_id: 7,
+            stream_slot: 2,
+            generation: 3,
+            event: nndesk_protocol::AppWindowInputEvent::Pointer {
+                pos: nndesk_protocol::NormalizedCoord::from_unit_f32(f32::from(step) / 500.0, 0.5),
+            },
+        };
+        assert!(coalescer.push(pointer).is_none());
+        assert_eq!(coalescer.len(), 1);
+    }
+    let click = Message::AppWindowInput {
+        window_id: 7,
+        stream_slot: 2,
+        generation: 3,
+        event: nndesk_protocol::AppWindowInputEvent::Button {
+            pos: nndesk_protocol::NormalizedCoord::default(),
+            button: nndesk_protocol::MouseButton::Left,
+            state: nndesk_protocol::KeyState::Pressed,
+        },
+    };
+    assert!(matches!(
+        coalescer.push(click),
+        Some(Message::AppWindowInput { .. })
+    ));
+    let drained = coalescer.take();
+    assert_eq!(drained.len(), 1);
+    assert!(matches!(
+        &drained[0],
+        Message::AppWindowInput {
+            event: nndesk_protocol::AppWindowInputEvent::Pointer { .. },
+            ..
+        }
+    ));
+    assert!(coalescer.is_empty());
+}
+
+/// 重连候选覆盖次窗和模态框，但选择只能引用本次经过验证的快照。
+#[test]
+fn reconnect_selects_verified_secondary_or_dialog_only() {
+    let mut book = LaunchBook::default();
+    let main = window(1);
+    let mut secondary = window(2);
+    secondary.kind = Kind::Secondary;
+    secondary.parent_window_id = Some(1);
+    let mut dialog = window(3);
+    dialog.kind = Kind::ModalDialog;
+    dialog.parent_window_id = Some(2);
+    let mut popup = window(4);
+    popup.kind = Kind::TransientPopup;
+    let windows = [main, secondary, dialog, popup];
+    book.begin_reattach(10, "app", 0);
+    assert!(matches!(book.poll("app", &windows, 1).as_slice(),
+        [Message::AppLaunchResult { status: Launch::MultipleCandidates, windows, .. }]
+            if windows.iter().map(|item| item.window_id).collect::<Vec<_>>() == [1, 2, 3]));
+    book.begin(11, "app", Some(2), true, 2);
+    assert!(matches!(book.poll("app", &windows, 3).as_slice(),
+        [Message::AppLaunchResult { status: Launch::Attached, windows, .. }] if windows[0].window_id == 2));
+    assert!(book.take_reattach_attachment(11));
+    assert!(!book.take_reattach_attachment(11));
+
+    book.begin_reattach(12, "app", 4);
+    book.poll("app", &windows[..2], 5);
+    book.begin(13, "app", Some(3), true, 6);
+    assert!(matches!(
+        book.poll("app", &windows, 7).as_slice(),
+        [Message::AppLaunchResult {
+            status: Launch::Rejected,
+            ..
+        }]
+    ));
+    assert!(!book.take_reattach_attachment(13));
+
+    book.begin_reattach(14, "app", 8);
+    book.poll("app", &windows, 9);
+    book.begin(15, "app", Some(2), true, LAUNCH_TIMEOUT_MS + 9);
+    assert!(matches!(
+        book.poll("app", &windows, LAUNCH_TIMEOUT_MS + 10)
+            .as_slice(),
+        [Message::AppLaunchResult {
+            status: Launch::Rejected,
+            ..
+        }]
+    ));
+    assert!(!book.take_reattach_attachment(15));
+
+    book.begin(16, "app", None, true, LAUNCH_TIMEOUT_MS + 11);
+    assert!(
+        matches!(book.poll("app", &windows, LAUNCH_TIMEOUT_MS + 12).as_slice(),
+        [Message::AppLaunchResult { status: Launch::Attached, windows, .. }] if windows[0].window_id == 1)
+    );
+}
+
+/// 过期候选不能因次窗被重新识别为主窗而重新获得实例授权。
+#[test]
+fn expired_candidate_cannot_attach_promoted_secondary() {
+    let mut book = LaunchBook::default();
+    let mut secondary = window(2);
+    secondary.kind = Kind::Secondary;
+    book.begin_reattach(1, "app", 0);
+    book.poll("app", &[window(1), secondary.clone()], 1);
+    secondary.kind = Kind::Main;
+    book.begin(2, "app", Some(2), true, LAUNCH_TIMEOUT_MS + 1);
+    assert!(matches!(
+        book.poll("app", &[secondary], LAUNCH_TIMEOUT_MS + 1)
+            .as_slice(),
+        [Message::AppLaunchResult {
+            status: Launch::Rejected,
+            ..
+        }]
+    ));
+    assert!(!book.take_reattach_attachment(2));
+}
+
+/// 普通选窗也必须引用当前候选快照，新增窗口不能借已有会话绕过授权。
+#[test]
+fn ordinary_selection_requires_unexpired_candidate_membership() {
+    let mut book = LaunchBook::default();
+    book.begin(1, "app", None, true, 0);
+    book.poll("app", &[window(1), window(2)], 1);
+    book.begin(2, "app", Some(3), true, 2);
+    assert!(matches!(
+        book.poll("app", &[window(1), window(2), window(3)], 3)
+            .as_slice(),
+        [Message::AppLaunchResult {
+            status: Launch::Rejected,
+            ..
+        }]
+    ));
+    book.begin(3, "app", None, true, 4);
+    book.poll("app", &[window(1), window(2)], 5);
+    book.begin(4, "app", Some(2), true, LAUNCH_TIMEOUT_MS + 4);
+    assert!(matches!(
+        book.poll("app", &[window(1), window(2)], LAUNCH_TIMEOUT_MS + 5)
+            .as_slice(),
+        [Message::AppLaunchResult {
+            status: Launch::Rejected,
+            ..
+        }]
+    ));
+}
+
+/// 同一连接不回收槽位，直到耗尽关闭，旧视频帧不能命中新窗口。
+#[test]
+fn stream_slots_never_wrap_in_a_connection() {
+    let mut session = WindowSession::default();
+    for id in 1..=65534 {
+        session.reconcile([window(id)]);
+    }
+    assert!(!session.exhausted());
+    let messages = session.reconcile([window(65535)]);
+    assert!(session.exhausted());
+    assert!(
+        messages
+            .iter()
+            .any(|message| matches!(message, Message::SessionClosing { .. }))
+    );
+    assert!(session.catalog().all(|item| item.stream_slot != Some(1)));
+}
+
+/// 代次只因有效绑定变化更新，标题变化不干扰解码器。
+#[test]
+fn resize_invalidates_input_and_detach_excludes_rediscovery() {
+    let mut session = WindowSession::default();
+    let mut windows = [window(1), window(2)];
+    let initial = session.reconcile(windows.clone());
+    assert!(matches!(
+        initial[1],
+        Message::AppWindowStreamBound {
+            stream_slot: 1,
+            generation: 1,
+            width: 702,
+            height: 502,
+            ..
+        }
+    ));
+    assert!(session.bound(1, 1, 1).is_some());
+    assert!(session.bound(2, 1, 1).is_none());
+    assert!(session.bound(1, 2, 1).is_none());
+    assert!(session.bound(1, 1, 2).is_none());
+    windows[0].title = "changed".into();
+    assert_eq!(session.reconcile(windows.clone()).len(), 1);
+    windows[0].rect.width = 900;
+    session.reconcile(windows.clone());
+    assert!(session.bound(1, 1, 1).is_none());
+    assert!(session.bound(1, 3, 3).is_some());
+    assert!(session.current_target(1).is_some());
+    session.detach(1);
+    session.reconcile(windows.clone());
+    assert!(session.current_target(1).is_none());
+    assert!(session.bound(2, 2, 2).is_some());
+    assert!(session.reconcile(windows).is_empty());
+    assert_eq!(session.catalog().count(), 1);
+}
+
+/// 最小化让出名额，聚焦唤醒时淘汰最久未用而非任意后台窗口。
+#[test]
+fn lru_budget_minimize_resume_and_fair_share() {
+    let mut windows = (1..=5).map(window).collect::<Vec<_>>();
+    windows[0].focused = true;
+    let mut session = WindowSession::default();
+    for id in 1..=4 {
+        session.focus(id);
+    }
+    let messages = session.reconcile(windows.clone());
+    assert_eq!(
+        session
+            .catalog()
+            .filter(|item| item.stream_slot.is_some())
+            .count(),
+        MAX_LIVE_APP_STREAMS
+    );
+    assert!(messages.iter().any(|msg| matches!(
+        msg,
+        Message::AppWindowPauseNotice {
+            window_id: 5,
+            reason: Pause::BudgetSuspended,
+            ..
+        }
+    )));
+    assert_eq!(session.budget(1, 12000, 60), (3000, 60));
+    assert_eq!(session.budget(3, 12000, 60), (3000, 15));
+    session.focus(5);
+    session.reconcile(windows.clone());
+    assert!(
+        session
+            .catalog()
+            .any(|item| item.window_id == 2 && item.state == State::PausedBudget)
+    );
+    assert!(
+        session
+            .catalog()
+            .any(|item| item.window_id == 5 && item.stream_slot == Some(5))
+    );
+    windows[4].minimized = true;
+    let messages = session.reconcile(windows);
+    assert!(messages.iter().any(|msg| matches!(
+        msg,
+        Message::AppWindowPauseNotice {
+            window_id: 5,
+            reason: Pause::Minimized,
+            ..
+        }
+    )));
+    assert!(
+        session
+            .catalog()
+            .any(|item| item.window_id == 2 && item.stream_slot == Some(6))
+    );
+}
+
+/// 弹出菜单只参与合成，模态框和副窗各有独立流，单路故障不重置兄弟窗口。
+#[test]
+fn lifecycle_and_isolated_failure() {
+    let mut session = WindowSession::default();
+    let mut windows = [window(1), window(2), window(3), window(4)];
+    windows[1].kind = Kind::ModalDialog;
+    windows[2].kind = Kind::Secondary;
+    windows[3].kind = Kind::TransientPopup;
+    session.reconcile(windows.clone());
+    assert_eq!(session.catalog().count(), 3);
+    session.pause(2, Pause::CaptureError);
+    session.reconcile(windows.clone());
+    assert!(session.bound(1, 1, 1).is_some());
+    assert!(session.bound(3, 3, 3).is_some());
+    assert!(session.bound(2, 2, 2).is_none());
+    session.reconcile([windows[0].clone()]);
+    assert_eq!(session.budget(1, 12000, 60).0, 12000);
+}

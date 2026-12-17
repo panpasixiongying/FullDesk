@@ -1,0 +1,902 @@
+//! 每条连接的单写者，所有命令和异步回调都经过当前目录复核。
+//! @author kongweiguang
+
+use super::*;
+use nndesk_application::{
+    DiscoveredWindow as Window, DiscoveredWindowKind as Kind, WindowCaptureTarget,
+    WindowDiscoveryPort, WindowInstanceToken,
+    host::standalone_app::{LaunchBook, LaunchPermit, ReattachContinuity, WindowSession},
+};
+use nndesk_infrastructure::platform::{
+    DesktopKind, query_host_session_snapshot, win_window_discovery::WinWindowDiscoveryAdapter,
+};
+use nndesk_media::{
+    input::win_window_input::{
+        InputOwner, InputTarget, activate, held_window_input, inject_window_input,
+        inspect_window_input, release_window_input,
+    },
+    pipeline::win_window_host::{WindowMediaRunner, WindowMediaSpec, WindowMediaStatus as Status},
+};
+use nndesk_protocol::{
+    AppLaunchStatus as Launch, AppWindowPauseReason as Pause, RemoteAppWindowCommand as Command,
+};
+use nndesk_transport::AbrController;
+use std::{
+    collections::{BTreeMap, HashSet, VecDeque},
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
+};
+
+/// 目录变空后仍需持续确认的额外宽限，避免首次瞬时遗漏立即拆链。
+const SESSION_CLOSE_CONFIRM_GRACE: Duration = Duration::from_millis(750);
+/// 待发送控制消息硬上限；目录与同窗暂停通告可合并，只有持续不可写才会触及上限。
+const PENDING_CONTROL_LIMIT: usize = 512;
+#[cfg(test)]
+#[path = "../tests/suites/standalone_control_queue.rs"]
+mod control_queue_tests;
+
+/// 最近窗口连续性记忆条数，按已验证对端+逻辑会话+应用隔离。
+const RESUME_MEMORY_LIMIT: usize = 256;
+
+static RESUME_MEMORY: OnceLock<Mutex<VecDeque<(String, WindowInstanceToken)>>> = OnceLock::new();
+
+/// 连续性键必须包含已验证对端身份与逻辑会话，禁止仅凭设备名或同应用跨对端续接。
+fn resume_key(record: &HostSessionRecord, app: &str) -> String {
+    format!(
+        "{}:{}:{app}",
+        record.peer_endpoint, record.logical_session_id
+    )
+}
+
+/// 记住已验证附着的窗口令牌：同一应用可能同时控制多个顶层窗口，全部留存才能在一扇关闭后
+/// 继续保留其余幸存窗口，而不是退回选窗。
+fn remember_resume_window(record: &HostSessionRecord, app: &str, token: WindowInstanceToken) {
+    let memory = RESUME_MEMORY.get_or_init(|| Mutex::new(VecDeque::new()));
+    let key = resume_key(record, app);
+    let mut entries = memory.lock().unwrap_or_else(|error| error.into_inner());
+    entries.retain(|(existing, remembered)| existing != &key || !remembered.matches(&token));
+    entries.push_back((key, token));
+    while entries.len() > RESUME_MEMORY_LIMIT {
+        entries.pop_front();
+    }
+}
+
+/// 返回该应用全部记忆令牌（最近附着优先），供重连时恢复所有仍幸存且已验证的窗口。
+fn lookup_resume_windows(record: &HostSessionRecord, app: &str) -> Vec<WindowInstanceToken> {
+    let memory = RESUME_MEMORY.get_or_init(|| Mutex::new(VecDeque::new()));
+    let key = resume_key(record, app);
+    memory
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .iter()
+        .rev()
+        .filter(|(existing, _)| existing == &key)
+        .map(|(_, token)| token.clone())
+        .collect()
+}
+
+#[path = "standalone_discovery.rs"]
+mod discovery;
+use discovery::Discovery;
+#[path = "standalone_streams.rs"]
+mod streams;
+#[path = "standalone_viewport.rs"]
+mod viewport;
+
+/// 锁屏优先于普通失焦，服务隔离桌面不提供窗口权限。
+pub(super) fn desktop() -> Result<(), Pause> {
+    let snapshot = query_host_session_snapshot();
+    if snapshot.session_locked {
+        Err(Pause::Locked)
+    } else if snapshot.desktop != DesktopKind::InteractiveDefault {
+        Err(Pause::UacOrSecureDesktop)
+    } else {
+        Ok(())
+    }
+}
+
+enum Event {
+    Ready(
+        u64,
+        String,
+        Option<u64>,
+        Vec<String>,
+        bool,
+        Option<(String, String, String)>,
+    ),
+    Failed(u64, String),
+    Media(u64, u16, u64, Status),
+    Idr(u16),
+}
+
+struct Session {
+    start: Start,
+    owner: (String, u64),
+    discovery: Discovery,
+    book: LaunchBook,
+    resolving: BTreeMap<u64, u64>,
+    launches: BTreeMap<u64, Arc<LaunchPermit>>,
+    session: WindowSession,
+    runners: BTreeMap<u16, WindowMediaRunner>,
+    events: mpsc::Sender<Event>,
+    abr: AbrController,
+    since: Instant,
+    retry: BTreeMap<u64, Instant>,
+    detached_restores: viewport::DetachedRestores,
+    viewport: Option<viewport::ViewportQueue>,
+    viewport_intents: viewport::PendingIntents,
+    cpu: HashSet<u64>,
+    attached: bool,
+    empty_since: Option<Instant>,
+    pending_control: VecDeque<Message>,
+    clean: Arc<AtomicBool>,
+    flush: bool,
+}
+
+/// 待发控制队列合并：只替换可覆盖状态，且必须原位保留它们的先后位置。
+///
+/// 根因：早期实现先 `retain` 掉旧 `AppWindowCatalogUpdate` 再 `push_back` 新目录，于是
+/// “队满 + 目录变更”后队列变成 `Bound → Catalog`；查看端 `Router::bind()` 因目录缺失拒绝绑定，
+/// 随后宿主又复用同一代次不再重传，窗口就永久黑屏。这里改为原位替换，目录始终在绑定之前。
+fn coalesce_pending_control(queue: &mut VecDeque<Message>, message: Message) {
+    match &message {
+        Message::AppWindowCatalogUpdate { .. } => {
+            if let Some(slot) = queue
+                .iter_mut()
+                .find(|pending| matches!(pending, Message::AppWindowCatalogUpdate { .. }))
+            {
+                *slot = message;
+                return;
+            }
+        }
+        Message::AppWindowPauseNotice { window_id, .. } => {
+            if let Some(slot) = queue.iter_mut().find(|pending| {
+                matches!(
+                    pending,
+                    Message::AppWindowPauseNotice {
+                        window_id: existing,
+                        ..
+                    } if existing == window_id
+                )
+            }) {
+                *slot = message;
+                return;
+            }
+        }
+        _ => {}
+    }
+    queue.push_back(message);
+}
+
+/// 共享事件钩子并定时校准，清理回执与改窗权限都只在本次连接内有效。
+pub(super) fn run(
+    start: Start,
+    receiver: mpsc::Receiver<Message>,
+    clean: Arc<AtomicBool>,
+    input: InputPumpState,
+) {
+    let (events, incoming) = mpsc::channel();
+    let requests = events.clone();
+    start.peer.set_on_display_idr_needed(Arc::new(move |slot| {
+        let _ = requests.send(Event::Idr(slot));
+    }));
+    let owner = (
+        format!(
+            "{}:{}",
+            start.record.peer_endpoint, start.record.logical_session_id
+        ),
+        start.record.session_generation,
+    );
+    let abr = AbrController::new(start.abr.clone());
+    start
+        .peer
+        .set_video_target_bitrate_kbps(start.config.bitrate_kbps);
+    let mut state = Session {
+        start,
+        owner,
+        discovery: Discovery::default(),
+        book: LaunchBook::default(),
+        resolving: BTreeMap::new(),
+        launches: BTreeMap::new(),
+        session: WindowSession::default(),
+        runners: BTreeMap::new(),
+        events,
+        abr,
+        since: Instant::now(),
+        retry: BTreeMap::new(),
+        detached_restores: viewport::DetachedRestores::default(),
+        viewport: None,
+        viewport_intents: viewport::PendingIntents::default(),
+        cpu: HashSet::new(),
+        attached: false,
+        empty_since: None,
+        pending_control: VecDeque::new(),
+        clean,
+        flush: false,
+    };
+    state.ensure_viewport();
+    let mut hook = WinWindowDiscoveryAdapter::default()
+        .subscribe()
+        .map_err(|error| tracing::warn!(%error,"窗口订阅失败，定时校准"))
+        .ok();
+    let mut next_scan = Instant::now();
+    let mut next_abr = Instant::now() + Duration::from_millis(250);
+    while !state.start.cancel.is_cancelled() {
+        let mut refresh = Instant::now() >= next_scan;
+        if let Some(source) = &hook {
+            match source.recv_timeout(0) {
+                Ok(event) => refresh |= event.is_some(),
+                Err(error) => {
+                    tracing::warn!(%error,"窗口订阅中断");
+                    hook = None;
+                }
+            }
+        }
+        if let Some((id, slot, generation)) = held_window_input(state.start.record.session_id) {
+            let target = state
+                .session
+                .bound(id, slot, generation)
+                .and_then(|_| state.discovery.input(id, &state.start.cancel));
+            if let Err(reason) =
+                inspect_window_input(state.start.record.session_id, target.as_ref())
+            {
+                state.notice(id, generation, reason);
+            }
+        }
+        state.flush_control();
+        for event in incoming.try_iter().take(32) {
+            refresh |= state.event(event);
+        }
+        if refresh {
+            state.scan();
+            next_scan = Instant::now() + Duration::from_millis(250);
+        }
+        if Instant::now() >= next_abr {
+            state.budget();
+            next_abr = Instant::now() + Duration::from_millis(250);
+        }
+        state.flush_control();
+        if state.flush {
+            state.flush = false;
+            for message in receiver.try_iter().take(256) {
+                if state.start.cancel.is_cancelled() {
+                    break;
+                }
+                if !matches!(message, Message::AppWindowInput { .. }) {
+                    state.command(message);
+                }
+            }
+        }
+        match receiver.recv_timeout(Duration::from_millis(12)) {
+            Ok(message) if !state.start.cancel.is_cancelled() => {
+                let input = matches!(message, Message::AppWindowInput { .. });
+                state.command(message);
+                if input
+                    && let Some(source) = &hook
+                    && let Err(error) = source.request_rescan()
+                {
+                    tracing::warn!(%error,"请求窗口校准失败");
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                for message in input.take_pointers() {
+                    if !state.start.cancel.is_cancelled() {
+                        state.command(message);
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    state.cancel_session("SessionLoopEnded", None, "run_loop_exit");
+    state.session = WindowSession::default();
+    release_window_input(state.start.record.session_id);
+    (state.start.withdraw)();
+    state.sync();
+    if let Some(mut source) = hook
+        && let Err(error) = source.shutdown()
+    {
+        tracing::error!(%error,"关闭窗口订阅失败");
+    }
+    if let Some(viewport) = &mut state.viewport {
+        viewport.finish(state.clean.load(Ordering::Acquire));
+    }
+}
+
+impl Session {
+    /// 统一撤销入口记录结构化原因，诊断可区分瞬时缺失、队列耗尽与远端撤权。
+    fn cancel_session(&self, reason: &str, window_id: Option<u64>, observation: &str) {
+        if reason == "SessionLoopEnded" {
+            tracing::info!(
+                logical_session_id = %self.start.record.logical_session_id,
+                connection_generation = self.start.record.session_generation,
+                session_id = %self.start.record.session_id,
+                window_id = ?window_id,
+                cancellation_reason = reason,
+                discovery_observation = observation,
+                queue_depth = self.pending_control.len(),
+                "单应用会话结束"
+            );
+        } else {
+            tracing::warn!(
+                logical_session_id = %self.start.record.logical_session_id,
+                connection_generation = self.start.record.session_generation,
+                session_id = %self.start.record.session_id,
+                window_id = ?window_id,
+                cancellation_reason = reason,
+                discovery_observation = observation,
+                queue_depth = self.pending_control.len(),
+                "取消单应用会话"
+            );
+        }
+        self.start.cancel.cancel();
+    }
+
+    /// 目录与换代通知必须有序可靠；瞬时拥塞进入有界待发队列并合并可覆盖状态，不立即拆链。
+    fn emit(&mut self, message: Message) {
+        if self.start.cancel.is_cancelled() {
+            return;
+        }
+        if self.pending_control.is_empty() && self.start.peer.try_enqueue_control(message.clone()) {
+            return;
+        }
+        coalesce_pending_control(&mut self.pending_control, message);
+        if self.pending_control.len() > PENDING_CONTROL_LIMIT {
+            self.cancel_session("ControlQueueFull", None, "pending_control_overflow");
+        }
+    }
+
+    /// 逐帧尝试冲刷待发控制队列；只有持续不可写触及硬上限才撤销会话。
+    fn flush_control(&mut self) {
+        while let Some(front) = self.pending_control.front() {
+            if self.start.peer.try_enqueue_control(front.clone()) {
+                self.pending_control.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// 失焦后清除积压输入而不吞掉窗口管理命令。
+    fn notice(&mut self, window_id: u64, generation: u64, reason: Pause) {
+        self.flush = true;
+        self.emit(Message::AppWindowPauseNotice {
+            window_id,
+            generation,
+            reason,
+        });
+    }
+
+    /// 系统目录和启动在独立任务执行；取消只撤销等待，不操作远程进程。
+    fn command(&mut self, message: Message) {
+        if self.start.cancel.is_cancelled() {
+            return;
+        }
+        match message {
+            Message::AppLaunchOrAttach {
+                request_id,
+                app_id,
+                executable_path,
+                args,
+                target_window_id,
+            } => {
+                self.resolve(
+                    request_id,
+                    app_id,
+                    executable_path,
+                    args,
+                    target_window_id,
+                    false,
+                );
+            }
+            Message::AppReattach {
+                request_id,
+                app_id,
+                executable_path,
+            } => {
+                self.resolve(request_id, app_id, executable_path, Vec::new(), None, true);
+            }
+            Message::AppCancelLaunch { request_id } => {
+                let unstarted = self
+                    .launches
+                    .remove(&request_id)
+                    .is_some_and(|permit| permit.cancel());
+                let reply = if self.resolving.remove(&request_id).is_some() {
+                    Some(self.book.fail(request_id, Launch::Cancelled))
+                } else if unstarted {
+                    self.book.cancel_unstarted(request_id)
+                } else {
+                    self.book.cancel(request_id)
+                };
+                if let Some(reply) = reply {
+                    self.emit(reply);
+                }
+            }
+            Message::AppWindowInput {
+                window_id,
+                stream_slot,
+                generation,
+                event,
+            } => {
+                // 迟到的释放事件不得抢占输入归属，也不得刷新剪贴板归属与连续性令牌。
+                if self
+                    .session
+                    .bound(window_id, stream_slot, generation)
+                    .is_some()
+                    && let Some(target) = self.discovery.input(window_id, &self.start.cancel)
+                {
+                    let owner = InputOwner::AppWindow {
+                        session_id: self.start.record.session_id,
+                        window_id,
+                        generation,
+                    };
+                    match inject_window_input(
+                        owner,
+                        &self.session,
+                        target,
+                        stream_slot,
+                        generation,
+                        event.clone(),
+                    ) {
+                        Ok(()) if event != nndesk_protocol::AppWindowInputEvent::ReleaseAll => {
+                            // 只有真实交互注入成功后，才转移剪贴板归属并刷新当前活动窗口的连续性令牌。
+                            self.start
+                                .orchestrator
+                                .set_clipboard_owner(self.start.record.session_id);
+                            if let Some((window, _)) = self.discovery.windows.get(&window_id) {
+                                let app = window.app_id.clone();
+                                let token = window.token.clone();
+                                remember_resume_window(&self.start.record, &app, token);
+                            }
+                        }
+                        Ok(()) => {}
+                        Err(reason) => self.notice(window_id, generation, reason),
+                    }
+                }
+            }
+            Message::AppWindowCommand {
+                window_id,
+                generation,
+                command,
+            } => self.window(window_id, generation, command),
+            Message::RequestIdr { display_id, .. } => {
+                self.event(Event::Idr(display_id));
+            }
+            Message::UpdateProfile(profile) => self.abr.reconfigure_from_profile(&profile),
+            _ => {}
+        }
+    }
+
+    /// 两种请求共用目录校验，重连的仅附着标志贯穿异步回调，不能产生启动副作用。
+    fn resolve(
+        &mut self,
+        request_id: u64,
+        app_id: String,
+        executable_path: String,
+        args: Vec<String>,
+        target_window_id: Option<u64>,
+        reattach: bool,
+    ) {
+        if self.book.known(request_id) || self.resolving.contains_key(&request_id) {
+            return;
+        }
+        if self.resolving.len() >= 8 || self.discovery.apps.len() >= 32 || desktop().is_err() {
+            let reply = self.book.fail(request_id, Launch::Rejected);
+            self.emit(reply);
+            return;
+        }
+        self.resolving
+            .insert(request_id, self.since.elapsed().as_millis() as u64);
+        let system = self.start.system.clone();
+        let events = self.events.clone();
+        tokio::task::spawn_blocking(move || {
+            let result = discovery::resolve(&app_id, &executable_path, system.as_ref());
+            let _ = events.send(Event::Ready(
+                request_id,
+                app_id,
+                target_window_id,
+                args,
+                reattach,
+                result,
+            ));
+        });
+    }
+
+    /// 异步回调必须复核原请求或绑定，旧代次的失败不能暂停已恢复的窗口。
+    fn event(&mut self, event: Event) -> bool {
+        match event {
+            Event::Ready(id, app, target, args, reattach, result) => {
+                let Some(started) = self.resolving.remove(&id) else {
+                    return false;
+                };
+                if self.since.elapsed().as_millis() as u64
+                    >= started + nndesk_application::host::standalone_app::LAUNCH_TIMEOUT_MS
+                {
+                    let reply = self.book.fail(id, Launch::Failed);
+                    self.emit(reply);
+                    return false;
+                }
+                let Some((name, path, image)) = result else {
+                    let reply = self.book.fail(id, Launch::Rejected);
+                    self.emit(reply);
+                    return false;
+                };
+                if discovery::duplicate_image(&self.discovery.apps, &app, &image) {
+                    let reply = self.book.fail(id, Launch::Rejected);
+                    self.emit(reply);
+                    return false;
+                }
+                self.discovery.apps.insert(app.clone(), image);
+                self.discovery.scan();
+                let decision = discovery::launch_discovery_decision(
+                    self.discovery.running(&app, reattach),
+                    self.discovery.discovery_failed(&app),
+                    reattach,
+                );
+                if decision == discovery::LaunchDiscoveryDecision::Reject {
+                    let reply = self.book.fail(id, Launch::Rejected);
+                    self.emit(reply);
+                    return false;
+                }
+                if reattach {
+                    let tokens = lookup_resume_windows(&self.start.record, &app);
+                    let continuity = ReattachContinuity {
+                        previous_token: tokens.first().cloned(),
+                        previous_tokens: tokens,
+                        single_instance: self.discovery.single_instance(&app),
+                    };
+                    self.book
+                        .begin_reattach_with_continuity(id, &app, started, continuity);
+                    return true;
+                }
+                if self.book.begin(
+                    id,
+                    &app,
+                    target,
+                    decision == discovery::LaunchDiscoveryDecision::Attach,
+                    started,
+                ) {
+                    let system = self.start.system.clone();
+                    let events = self.events.clone();
+                    let cancel = self.start.cancel.clone();
+                    let permit = Arc::new(LaunchPermit::default());
+                    self.launches.insert(id, permit.clone());
+                    tokio::task::spawn_blocking(move || {
+                        if !cancel.is_cancelled()
+                            && permit.claim()
+                            && (desktop().is_err()
+                                || system.launch_remote_app(&name, &path, &args).is_err())
+                        {
+                            let _ = events.send(Event::Failed(id, app));
+                        }
+                    });
+                }
+            }
+            Event::Failed(id, app) => {
+                self.launches.remove(&id);
+                if let Some(reply) = self.book.launch_failed(id) {
+                    self.emit(reply);
+                } else {
+                    self.book.forget_failed_app(&app);
+                }
+            }
+            Event::Idr(slot) => {
+                if let Some(runner) = self.runners.get(&slot) {
+                    runner.request_idr();
+                }
+                return false;
+            }
+            Event::Media(id, slot, generation, status) => {
+                if self.session.bound(id, slot, generation).is_none() {
+                    return false;
+                }
+                let reason = match status {
+                    Status::Minimized => Pause::Minimized,
+                    Status::Denied => desktop().err().unwrap_or(Pause::UacOrSecureDesktop),
+                    Status::Resized(width, height) => {
+                        self.session.surface_changed(id, width, height);
+                        return true;
+                    }
+                    Status::Failed => {
+                        self.cpu.insert(id);
+                        Pause::CaptureError
+                    }
+                    Status::Closed => Pause::CaptureError,
+                };
+                self.session.pause(id, reason);
+                self.retry
+                    .insert(id, Instant::now() + Duration::from_secs(1));
+            }
+        }
+        true
+    }
+
+    /// 摘除先撤销本窗的用户命令，再独立安排清理；没有视口控制器时不积压无法执行的请求。
+    fn window(&mut self, id: u64, generation: u64, command: Command) {
+        if command == Command::Detach {
+            let Some(token) = self
+                .session
+                .current_target(id)
+                .map(|window| window.token.clone())
+            else {
+                return;
+            };
+            if let Some(viewport) = &mut self.viewport {
+                viewport.revoke(id);
+            }
+            self.session.detach(id);
+            if self.start.viewport.is_some() {
+                self.detached_restores.defer(token);
+            }
+            self.publish();
+            if self.session.catalog().next().is_none()
+                && self.resolving.is_empty()
+                && !self.book.has_waiters()
+            {
+                self.clean.store(true, Ordering::Release);
+                self.cancel_session(
+                    "ExplicitLastWindowDetached",
+                    Some(id),
+                    "user_detached_last_window",
+                );
+            }
+            return;
+        }
+        let Some(window) = self.session.target(id, generation) else {
+            return;
+        };
+        let Some((_, adapter)) = self.discovery.windows.get(&id) else {
+            return;
+        };
+        if !adapter.validate(&window.token) {
+            return;
+        }
+        if command == Command::RequestIdr {
+            if let Some(slot) = self
+                .session
+                .catalog()
+                .find(|item| item.window_id == id)
+                .and_then(|item| item.stream_slot)
+                && let Some(runner) = self.runners.get(&slot)
+            {
+                runner.request_idr();
+            }
+            return;
+        }
+        if desktop().is_err() {
+            return;
+        }
+        if matches!(command, Command::Focus | Command::Restore) {
+            self.start
+                .orchestrator
+                .set_clipboard_owner(self.start.record.session_id);
+            activate(&window.token, command == Command::Restore);
+            self.session.focus(id);
+            self.scan();
+            if self
+                .session
+                .catalog()
+                .any(|item| item.window_id == id && item.focused && item.stream_slot.is_some())
+            {
+                self.emit(Message::AppWindowCatalogUpdate {
+                    windows: self.session.catalog().cloned().collect(),
+                });
+            }
+            return;
+        }
+        if self.start.viewport.is_none() {
+            return;
+        }
+        let kind = match command {
+            Command::Resize {
+                width,
+                height,
+                commit: true,
+            } if width > 0 && height > 0 => viewport::IntentKind::Resize(width, height),
+            Command::RestoreOriginalBounds => viewport::IntentKind::Restore,
+            _ => return,
+        };
+        if !self.viewport_intents.push(viewport::Intent {
+            id,
+            generation,
+            token: window.token.clone(),
+            kind,
+        }) {
+            self.cancel_session(
+                "ViewportIntentQueueFull",
+                Some(id),
+                "viewport_intent_queue_full",
+            );
+            return;
+        }
+        self.scan();
+    }
+
+    /// 忙碌的旧工作者释放后重试，不在会话泵等待账本锁。
+    fn ensure_viewport(&mut self) {
+        if self.viewport.is_some() || self.start.cancel.is_cancelled() {
+            return;
+        }
+        if let Some(viewport) = &self.start.viewport {
+            match viewport::ViewportQueue::start(
+                viewport.clone(),
+                self.owner.clone(),
+                self.start.cancel.clone(),
+            ) {
+                Ok(queue) => self.viewport = queue,
+                Err(error) => {
+                    tracing::error!(%error, "启动窗口账本工作者失败");
+                    self.cancel_session(
+                        "ViewportWorkerUnavailable",
+                        None,
+                        "viewport_worker_start_failed",
+                    );
+                }
+            }
+        }
+    }
+
+    /// 先按最新目录淘汰失效意图，再排旧清理和新命令，锁屏或租约繁忙也不保留旧代次。
+    fn restore_detached(&mut self) {
+        self.viewport_intents.reconcile(&self.session);
+        self.ensure_viewport();
+        let Some(viewport) = &mut self.viewport else {
+            return;
+        };
+        for (token, settled) in viewport.take_results() {
+            self.detached_restores.complete(token, settled);
+        }
+        if desktop().is_err() {
+            return;
+        }
+        self.detached_restores
+            .dispatch(|token| viewport.restore_detached(token));
+        while let Some(intent) = self.viewport_intents.pop() {
+            if !self
+                .discovery
+                .windows
+                .get(&intent.id)
+                .is_some_and(|(_, adapter)| adapter.validate(&intent.token))
+            {
+                continue;
+            }
+            self.detached_restores.supersede(&intent.token);
+            if !viewport.command(intent) {
+                break;
+            }
+        }
+    }
+
+    /// 先刷新发现结果再通过发布流程提交改窗，避免租约恢复时沿用上一轮目录。
+    fn scan(&mut self) {
+        self.discovery.scan();
+        let now = self.since.elapsed().as_millis() as u64;
+        for (id, _) in self
+            .resolving
+            .extract_if(.., |_, started| {
+                now >= *started + nndesk_application::host::standalone_app::LAUNCH_TIMEOUT_MS
+            })
+            .collect::<Vec<_>>()
+        {
+            let reply = self.book.fail(id, Launch::Failed);
+            self.emit(reply);
+        }
+        for app in self.discovery.apps.keys().cloned().collect::<Vec<_>>() {
+            let windows = self
+                .discovery
+                .windows
+                .values()
+                .filter(|(window, _)| window.app_id == app)
+                .map(|(window, _)| window.clone())
+                .collect::<Vec<_>>();
+            for reply in self.book.poll(&app, &windows, now) {
+                if let Message::AppLaunchResult { request_id, .. } = &reply
+                    && let Some(permit) = self.launches.remove(request_id)
+                {
+                    permit.cancel();
+                }
+                if let Message::AppLaunchResult {
+                    request_id,
+                    status: Launch::Attached | Launch::StartedAndAttached,
+                    windows,
+                    ..
+                } = &reply
+                {
+                    let id = windows[0].window_id;
+                    if self.book.take_reattach_attachment(*request_id) {
+                        self.discovery.attach_window_tree(id);
+                        // 恢复同一应用其余仍幸存且已验证的窗口：重连不能丢失原有多顶层窗口控制范围。
+                        for token in lookup_resume_windows(&self.start.record, &app) {
+                            let survivor =
+                                self.discovery.windows.values().find_map(|(window, _)| {
+                                    (window.app_id == app && token.matches(&window.token))
+                                        .then_some(window.window_id)
+                                });
+                            if let Some(survivor) = survivor
+                                && survivor != id
+                            {
+                                self.discovery.attach_window_tree(survivor);
+                            }
+                        }
+                    } else {
+                        self.discovery.attach(id);
+                    }
+                    if let Some((window, _)) = self.discovery.windows.get(&id) {
+                        remember_resume_window(&self.start.record, &app, window.token.clone());
+                    }
+                    self.session.attach(id);
+                    self.attached = true;
+                }
+                self.emit(reply);
+            }
+        }
+        if desktop().is_ok() {
+            self.retry.retain(|id, when| {
+                if *when <= Instant::now() {
+                    self.session.retry(*id);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        self.publish();
+        let awaiting_files = self.attached
+            && self.session.catalog().next().is_none()
+            && self.resolving.is_empty()
+            && !self.book.has_waiters();
+        if awaiting_files {
+            let since = *self.empty_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= SESSION_CLOSE_CONFIRM_GRACE {
+                self.clean.store(true, Ordering::Release);
+                self.cancel_session(
+                    "LastWindowConfirmedClosed",
+                    None,
+                    "window_catalog_empty_past_grace",
+                );
+            } else {
+                tracing::info!(
+                    logical_session_id = %self.start.record.logical_session_id,
+                    connection_generation = self.start.record.session_generation,
+                    window_id = ?None::<u64>,
+                    cancellation_reason = "Pending",
+                    discovery_observation = "last_window_temporarily_missing",
+                    queue_depth = self.pending_control.len(),
+                    "等待最后窗口关闭确认"
+                );
+            }
+        } else {
+            self.empty_since = None;
+        }
+    }
+
+    /// 目录校准后立即撤销关闭或换代的权限，待提交命令与工作者共用同一轮目录。
+    fn publish(&mut self) {
+        let windows = self.discovery.selected.iter().filter_map(|id| {
+            self.discovery
+                .windows
+                .get(id)
+                .map(|(window, _)| window.clone())
+        });
+        let changes = self.session.reconcile(windows);
+        if let Some(viewport) = &mut self.viewport {
+            viewport.reconcile(&self.session);
+        }
+        let session_id = self.start.record.session_id;
+        if let Some((id, slot, generation)) = held_window_input(session_id)
+            && self.session.bound(id, slot, generation).is_none()
+        {
+            release_window_input(session_id);
+        }
+        for message in changes {
+            self.emit(message);
+        }
+        if self.session.exhausted() {
+            self.cancel_session("AppVideoSlotExhausted", None, "stream_slot_exhausted");
+        }
+        if !self.start.cancel.is_cancelled() {
+            self.restore_detached();
+        }
+        self.sync();
+    }
+}

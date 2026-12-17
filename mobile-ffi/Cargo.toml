@@ -1,0 +1,42 @@
+[package]
+name = "fulldesk-mobile-ffi"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.98"
+license = "GPL-3.0-or-later"
+description = "Native Rust FFI & Android JNI core for FullDesk mobile remote desktop (Iroh QUIC P2P + 4-plane protocol + MediaCodec video feed)."
+
+[lib]
+name = "fulldesk_mobile_ffi"
+crate-type = ["rlib"]
+
+[dependencies]
+nndesk-domain = { path = "../client/crates/domain" }
+nndesk-protocol = { path = "../client/crates/protocol" }
+nndesk-application = { path = "../client/crates/application" }
+nndesk-transport = { path = "../client/crates/transport" }
+nndesk-uu-engine = { path = "../client/crates/uu-engine" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tracing = "0.1"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package.iroh]
+opt-level = 3
+
+[profile.dev.package.noq]
+opt-level = 3
+
+[profile.dev.package.noq-proto]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = "symbols"

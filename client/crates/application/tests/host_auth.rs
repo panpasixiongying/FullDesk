@@ -1,0 +1,842 @@
+//! 被控端鉴权与防爆破锁定、设备目录 mDNS 合并、文件传输 BLAKE3 校验与端口映射冲突测试。
+//!
+//! @author kongweiguang
+
+mod support;
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use chrono::{Duration as ChronoDuration, Utc};
+use nndesk_application::{
+    AppError, AuthMethod, CodecCapabilities, ControlMessage, DefaultHostAuthVerifier,
+    DeviceDirectoryService, DisplayDescriptor, FileTransferService, HostSessionConfig,
+    HostSessionOrchestrator, PortForwardService, ReliableInputEvent, ShutdownDeadline,
+    ViewerConnectRequest, ViewerSessionOrchestrator,
+    ports::{
+        media::{InputInjector, VirtualDisplayHandle, VirtualDisplayPort, VirtualDisplaySpec},
+        storage::DeviceRepository,
+        transport::{DiscoveredLanPeer, LanDiscovery, PeerAddress, TransportEndpoint},
+    },
+};
+use nndesk_domain::{
+    AccessMode, AccessPolicy, Device, DeviceDiscoverySource, DeviceId, DeviceOs, DeviceStatus,
+    DomainErrorCode, EndpointIdentity, PortForwardDirection, PortMappingRule, PortProtocol,
+    StreamProfile, TransferState,
+};
+use support::{MemoryBulkStream, MemoryEndpoint};
+use uuid::Uuid;
+
+fn peer_id(tag: &str) -> EndpointIdentity {
+    EndpointIdentity::parse(format!("nndesk_auth_{tag}_0123456789")).expect("valid endpoint")
+}
+
+#[derive(Default)]
+struct SpyInputInjector {
+    events: Vec<ReliableInputEvent>,
+}
+
+impl InputInjector for SpyInputInjector {
+    fn inject_reliable(&mut self, event: &ReliableInputEvent) -> Result<(), AppError> {
+        self.events.push(event.clone());
+        Ok(())
+    }
+
+    fn inject_mouse_move(&mut self, _display_id: u16, _x: u16, _y: u16) -> Result<(), AppError> {
+        Ok(())
+    }
+
+    fn inject_mouse_relative(&mut self, _dx: i16, _dy: i16) -> Result<(), AppError> {
+        Ok(())
+    }
+
+    fn release_all_modifiers(&mut self) -> Result<(), AppError> {
+        self.events.push(ReliableInputEvent::ReleaseAllModifiers);
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct SpyVirtualDisplay {
+    active: Mutex<Vec<VirtualDisplayHandle>>,
+    restored_all: Mutex<bool>,
+}
+
+impl VirtualDisplayPort for SpyVirtualDisplay {
+    fn create_or_activate(
+        &self,
+        spec: VirtualDisplaySpec,
+    ) -> Result<VirtualDisplayHandle, AppError> {
+        let handle = VirtualDisplayHandle::with_slot_mode(99, spec.slot, spec.mode, "vdisp-99");
+        self.active.lock().expect("lock").push(handle.clone());
+        Ok(handle)
+    }
+
+    fn restore_physical_topology(&self, handle: &VirtualDisplayHandle) -> Result<(), AppError> {
+        self.active
+            .lock()
+            .expect("lock")
+            .retain(|item| item.token != handle.token);
+        Ok(())
+    }
+
+    fn restore_all(&self) -> Result<(), AppError> {
+        self.active.lock().expect("lock").clear();
+        *self.restored_all.lock().expect("lock") = true;
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct InMemoryDeviceRepo {
+    devices: Mutex<HashMap<DeviceId, Device>>,
+}
+
+#[async_trait::async_trait]
+impl DeviceRepository for InMemoryDeviceRepo {
+    async fn list_devices(&self) -> Result<Vec<Device>, AppError> {
+        Ok(self
+            .devices
+            .lock()
+            .expect("lock")
+            .values()
+            .cloned()
+            .collect())
+    }
+
+    async fn get_device(&self, id: DeviceId) -> Result<Option<Device>, AppError> {
+        Ok(self.devices.lock().expect("lock").get(&id).cloned())
+    }
+
+    async fn find_by_endpoint(
+        &self,
+        endpoint_id: &EndpointIdentity,
+    ) -> Result<Option<Device>, AppError> {
+        Ok(self
+            .devices
+            .lock()
+            .expect("lock")
+            .values()
+            .find(|item| &item.endpoint_id == endpoint_id)
+            .cloned())
+    }
+
+    async fn save_device(&self, device: &Device) -> Result<(), AppError> {
+        self.devices
+            .lock()
+            .expect("lock")
+            .insert(device.id, device.clone());
+        Ok(())
+    }
+
+    async fn delete_device(&self, id: DeviceId) -> Result<bool, AppError> {
+        Ok(self.devices.lock().expect("lock").remove(&id).is_some())
+    }
+}
+
+struct StaticLanDiscovery {
+    peers: Vec<DiscoveredLanPeer>,
+}
+
+#[async_trait::async_trait]
+impl LanDiscovery for StaticLanDiscovery {
+    async fn start_advertising(&self, _name: &str, _os: DeviceOs) -> Result<(), AppError> {
+        Ok(())
+    }
+
+    async fn stop_advertising(&self) -> Result<(), AppError> {
+        Ok(())
+    }
+
+    async fn discovered_peers(&self) -> Result<Vec<DiscoveredLanPeer>, AppError> {
+        Ok(self.peers.clone())
+    }
+}
+
+#[tokio::test]
+async fn host_enforces_brute_force_lockout_and_restores_virtual_display_on_shutdown() {
+    let viewer_id = peer_id("attacker");
+    let host_id = peer_id("target");
+    let (viewer_ep, host_ep) = MemoryEndpoint::pair(viewer_id, host_id.clone());
+
+    let policy = AccessPolicy {
+        max_auth_failures_before_lockout: 2,
+        base_lockout_secs: 30,
+        max_lockout_secs: 120,
+        ..AccessPolicy::default()
+    };
+    let vdisp = Arc::new(SpyVirtualDisplay::default());
+    let host = Arc::new(
+        HostSessionOrchestrator::new(
+            policy,
+            HostSessionConfig {
+                host_name: "host-box".to_owned(),
+                host_os: DeviceOs::Windows,
+                capabilities: CodecCapabilities::baseline(),
+                displays: vec![DisplayDescriptor {
+                    id: 0,
+                    name: "Display 1".to_owned(),
+                    model_name: Some("Q27G2G3R4B".to_owned()),
+                    width: 1920,
+                    height: 1080,
+                    refresh_hz: 60,
+                    x: 0,
+                    y: 0,
+                    is_primary: true,
+                    is_virtual: false,
+                    scale_percent: 100,
+                    dpi_scale_percent: 100,
+                }],
+                default_profile: StreamProfile::balanced(),
+            },
+            Arc::new(DefaultHostAuthVerifier),
+            Some(vdisp.clone()),
+        )
+        .expect("host"),
+    );
+
+    let t0 = Utc::now();
+    let pin = host
+        .rotate_temporary_pin([5, 4, 3, 2, 1, 0, 9, 8], t0, 600, false)
+        .expect("pin");
+
+    // 连续 2 次错误 PIN 触发防爆破锁定，第 3 次（即使仍在锁定期内提交正确 PIN）必须立即被拦截
+    for attempt in 0..3 {
+        let host_clone = Arc::clone(&host);
+        let host_ep_clone = Arc::clone(&host_ep);
+        let now_for_host = t0 + ChronoDuration::seconds(attempt);
+        let host_task = tokio::spawn(async move {
+            let incoming = host_ep_clone.accept().await.expect("accept");
+            host_clone
+                .handle_incoming_peer(
+                    incoming,
+                    now_for_host,
+                    ShutdownDeadline::from_timeout(Duration::from_secs(3)),
+                )
+                .await
+        });
+
+        let viewer = ViewerSessionOrchestrator::new(
+            viewer_ep.clone(),
+            host_id.clone(),
+            None,
+            AccessMode::FullControl,
+            StreamProfile::balanced(),
+        )
+        .expect("viewer");
+
+        let credential = if attempt < 2 {
+            b"wrong-pin".to_vec()
+        } else {
+            pin.code().as_bytes().to_vec()
+        };
+
+        let viewer_res = viewer
+            .connect(
+                ViewerConnectRequest {
+                    target: PeerAddress::from_endpoint(host_id.clone()),
+                    device_id: None,
+                    access_mode: AccessMode::FullControl,
+                    profile: StreamProfile::balanced(),
+                    auth_method: AuthMethod::TemporaryPin,
+                    credential,
+                    capabilities: CodecCapabilities::baseline(),
+                    client_name: "Attacker".to_owned(),
+                    client_os: DeviceOs::Linux,
+                },
+                ShutdownDeadline::from_timeout(Duration::from_secs(3)),
+            )
+            .await;
+
+        let host_res = host_task.await.expect("host task");
+        if attempt < 2 {
+            assert!(matches!(host_res, Err(AppError::AuthFailed(_))));
+        } else {
+            // 被控端锁定后不仅本地返回 AuthLockedOut，还要向客户端下发可读中文锁定原因
+            match viewer_res {
+                Err(AppError::AuthFailed(msg)) => assert!(msg.contains("已锁定"), "got {msg}"),
+                other => panic!("expected viewer AuthFailed lockout reason, got {other:?}"),
+            }
+            match host_res {
+                Err(AppError::Domain(err)) => {
+                    assert_eq!(err.code(), DomainErrorCode::AuthLockedOut);
+                }
+                other => panic!("expected AuthLockedOut, got {other:?}"),
+            }
+        }
+    }
+
+    // 锁定期过期后使用正确 PIN 可正常建链、激活超级屏并在 shutdown_all 时强制还原物理屏
+    let host_clone = Arc::clone(&host);
+    let host_ep_clone = Arc::clone(&host_ep);
+    let after_lockout = t0 + ChronoDuration::seconds(45);
+    let host_task = tokio::spawn(async move {
+        let incoming = host_ep_clone.accept().await.expect("accept");
+        host_clone
+            .handle_incoming_peer(
+                incoming,
+                after_lockout,
+                ShutdownDeadline::from_timeout(Duration::from_secs(3)),
+            )
+            .await
+            .expect("auth succeeds after lockout")
+    });
+
+    let viewer = ViewerSessionOrchestrator::new(
+        viewer_ep,
+        host_id.clone(),
+        None,
+        AccessMode::FullControl,
+        StreamProfile::balanced(),
+    )
+    .expect("viewer");
+    viewer
+        .connect(
+            ViewerConnectRequest {
+                target: PeerAddress::from_endpoint(host_id),
+                device_id: None,
+                access_mode: AccessMode::FullControl,
+                profile: StreamProfile::balanced(),
+                auth_method: AuthMethod::TemporaryPin,
+                credential: pin.code().as_bytes().to_vec(),
+                capabilities: CodecCapabilities::baseline(),
+                client_name: "TrustedViewer".to_owned(),
+                client_os: DeviceOs::Windows,
+            },
+            ShutdownDeadline::from_timeout(Duration::from_secs(3)),
+        )
+        .await
+        .expect("viewer connects after lockout");
+
+    let record = host_task.await.expect("host record");
+    let mut injector = SpyInputInjector::default();
+    host.handle_control_message(
+        record.session_id,
+        &ControlMessage::RequestVirtualDisplay {
+            width: 2560,
+            height: 1440,
+            refresh_hz: 120,
+            make_primary: true,
+        },
+        &mut injector,
+    )
+    .expect("virtual display activated");
+    // 连续请求虚拟显示器必须先还原旧句柄，避免重复堆叠泄漏
+    host.handle_control_message(
+        record.session_id,
+        &ControlMessage::RequestVirtualDisplay {
+            width: 3840,
+            height: 2160,
+            refresh_hz: 60,
+            make_primary: true,
+        },
+        &mut injector,
+    )
+    .expect("second virtual display replaces old");
+    assert_eq!(vdisp.active.lock().expect("lock").len(), 1);
+
+    // 收到 SessionClosing 时单会话即刻移除、释放修饰键并还原虚拟显示器（不依赖整机 shutdown_all）
+    host.handle_control_message(
+        record.session_id,
+        &ControlMessage::SessionClosing {
+            reason: "client closed".to_owned(),
+        },
+        &mut injector,
+    )
+    .expect("session closing cleans up single session");
+    assert!(host.active_sessions().is_empty());
+    assert!(vdisp.active.lock().expect("lock").is_empty());
+    assert!(
+        injector
+            .events
+            .contains(&ReliableInputEvent::ReleaseAllModifiers)
+    );
+
+    host.shutdown_all(ShutdownDeadline::from_timeout(Duration::from_secs(2)))
+        .await
+        .expect("shutdown restores displays");
+    assert!(*vdisp.restored_all.lock().expect("lock"));
+}
+
+/// 合并发现快照后须保持节点主键，防止后续工具操作和应用编辑无法找到原选择。
+#[tokio::test]
+async fn directory_merges_lan_peers_and_tools_verify_blake3_and_port_conflicts() {
+    let saved_id = peer_id("saved");
+    let lan_only_id = peer_id("lanonly");
+    let repo = Arc::new(InMemoryDeviceRepo::default());
+    let discovery = Arc::new(StaticLanDiscovery {
+        peers: vec![
+            DiscoveredLanPeer {
+                endpoint_id: saved_id.clone(),
+                device_name: "bwy-bjb".to_owned(),
+                os: DeviceOs::Windows,
+                addresses: vec!["192.168.1.20:4433".to_owned()],
+                discovered_at: Utc::now(),
+            },
+            DiscoveredLanPeer {
+                endpoint_id: lan_only_id.clone(),
+                device_name: "studio-mac".to_owned(),
+                os: DeviceOs::MacOs,
+                addresses: vec!["192.168.1.35:4433".to_owned()],
+                discovered_at: Utc::now(),
+            },
+        ],
+    });
+    let dir = DeviceDirectoryService::new(repo, Some(discovery), None);
+    dir.add_device("我的笔记本", saved_id.clone(), DeviceOs::Windows)
+        .await
+        .expect("device added");
+
+    let merged = dir.list_merged_devices().await.expect("merged list");
+    assert_eq!(merged.len(), 2);
+    let saved_item = merged
+        .iter()
+        .find(|item| item.endpoint_id == saved_id)
+        .expect("saved item");
+    assert_eq!(saved_item.name, "我的笔记本");
+    assert_eq!(saved_item.status, DeviceStatus::Online);
+    assert_eq!(saved_item.discovery_source, DeviceDiscoverySource::Saved);
+
+    let lan_item = merged
+        .iter()
+        .find(|item| item.endpoint_id == lan_only_id)
+        .expect("lan item");
+    assert_eq!(lan_item.discovery_source, DeviceDiscoverySource::LanMdns);
+    let refreshed = dir.list_merged_devices().await.expect("refresh discovery");
+    assert!(
+        refreshed
+            .iter()
+            .any(|item| item.id == lan_item.id && item.endpoint_id == lan_only_id)
+    );
+
+    let ticket = dir
+        .generate_share_ticket(
+            PeerAddress::from_endpoint(saved_id.clone()),
+            Some("我的笔记本".to_owned()),
+            Some(DeviceOs::Windows),
+        )
+        .expect("ticket encoded");
+    let parsed = dir.parse_connect_target(&ticket).expect("ticket decoded");
+    assert_eq!(parsed.address.endpoint_id, saved_id);
+
+    // 文件传输 BLAKE3 完整性端到端闭环
+    let (sender_stream, receiver_stream) = MemoryBulkStream::pair();
+    let sender_svc = Arc::new(FileTransferService::new());
+    let receiver_svc = Arc::new(FileTransferService::new());
+    let payload = vec![0x5Au8; 150_000];
+    let payload_for_send = payload.clone();
+    let sender_svc_clone = Arc::clone(&sender_svc);
+
+    let send_task = tokio::spawn(async move {
+        sender_svc_clone
+            .send_bytes(
+                &sender_stream,
+                "bundle.tar".to_owned(),
+                "C:\\tmp\\bundle.tar".to_owned(),
+                "/tmp/bundle.tar".to_owned(),
+                &payload_for_send,
+                Some(32_768),
+            )
+            .await
+            .expect("send succeeds")
+    });
+
+    let (recv_task, received_bytes) = receiver_svc
+        .receive_bytes(&receiver_stream, "D:\\recv\\bundle.tar".to_owned())
+        .await
+        .expect("receive succeeds");
+    let sent_task = send_task.await.expect("send joined");
+
+    assert_eq!(sent_task.state, TransferState::Completed);
+    assert_eq!(recv_task.state, TransferState::Completed);
+    assert_eq!(received_bytes, payload);
+
+    // 端口映射冲突检测
+    let pf = PortForwardService::new();
+    let rule1 = PortMappingRule {
+        id: Uuid::new_v4(),
+        name: "Web".to_owned(),
+        protocol: PortProtocol::Tcp,
+        direction: PortForwardDirection::LocalToRemote,
+        bind_host: "127.0.0.1".to_owned(),
+        bind_port: 8080,
+        target_host: "127.0.0.1".to_owned(),
+        target_port: 8080,
+        enabled: true,
+    };
+    let rule2 = PortMappingRule {
+        id: Uuid::new_v4(),
+        name: "Conflict".to_owned(),
+        bind_host: "0.0.0.0".to_owned(),
+        ..rule1.clone()
+    };
+    pf.upsert_rule(rule1).expect("rule1 ok");
+    let conflict = pf
+        .upsert_rule(rule2)
+        .expect_err("wildcard port conflict rejected");
+    assert!(matches!(conflict, AppError::Conflict(_)));
+}
+
+#[test]
+fn negotiate_stream_parameters_clamps_h264_to_420_8bit_even_when_hevc_caps_exist() {
+    use nndesk_application::negotiate_stream_parameters;
+    use nndesk_domain::{ChromaSubsampling, ColorDepth, VideoCodecKind};
+
+    let full_caps = CodecCapabilities {
+        supported_codecs: vec![VideoCodecKind::Hevc, VideoCodecKind::H264],
+        supports_yuv444: true,
+        supports_hdr10: true,
+        yuv444_hdr_mutually_exclusive: false,
+        max_width: 3840,
+        max_height: 2160,
+        max_fps: 120,
+        supports_virtual_display: true,
+        supports_opus_audio: true,
+        supports_true_opus: true,
+        prefers_constrained_baseline: false,
+        audio_output_devices: Vec::new(),
+        audio_input_devices: Vec::new(),
+    };
+
+    let mut h264_req = StreamProfile::office_true_color();
+    h264_req.preferred_codec = VideoCodecKind::H264;
+    h264_req.chroma = ChromaSubsampling::Yuv444;
+    h264_req.color_depth = ColorDepth::Bit10;
+    let h264_neg = negotiate_stream_parameters(&h264_req, &full_caps, &full_caps, &[]);
+    assert_eq!(h264_neg.selected_codec, VideoCodecKind::H264);
+    assert_eq!(h264_neg.chroma, ChromaSubsampling::Yuv420);
+    assert_eq!(h264_neg.color_depth, ColorDepth::Bit8);
+
+    let mut hevc_req = h264_req;
+    hevc_req.preferred_codec = VideoCodecKind::Hevc;
+    let hevc_neg = negotiate_stream_parameters(&hevc_req, &full_caps, &full_caps, &[]);
+    assert_eq!(hevc_neg.selected_codec, VideoCodecKind::Hevc);
+    assert_eq!(hevc_neg.chroma, ChromaSubsampling::Yuv444);
+    assert_eq!(hevc_neg.color_depth, ColorDepth::Bit10);
+}
+
+/// 回归测试：`negotiate_stream_for_display` 按 4K/2K/1080p 协商分辨率自动缩放有效码率上限并推导初始码率，
+/// 同时对用户显式 `Custom` 固定码率档位严格保持原设定不擅自覆写。
+#[test]
+fn negotiate_stream_for_display_uses_resolution_aware_initial_bitrate_for_4k() {
+    use nndesk_application::negotiate_stream_for_display;
+    use nndesk_domain::{QualityPreset, VideoCodecKind};
+
+    let caps_4k = CodecCapabilities {
+        supported_codecs: vec![VideoCodecKind::Hevc, VideoCodecKind::H264],
+        supports_yuv444: true,
+        supports_hdr10: true,
+        yuv444_hdr_mutually_exclusive: true,
+        max_width: 3840,
+        max_height: 2160,
+        max_fps: 120,
+        supports_virtual_display: true,
+        supports_opus_audio: true,
+        supports_true_opus: true,
+        prefers_constrained_baseline: false,
+        audio_output_devices: Vec::new(),
+        audio_input_devices: Vec::new(),
+    };
+    let display_4k = DisplayDescriptor {
+        id: 0,
+        name: "4K Primary".to_owned(),
+        model_name: None,
+        width: 3840,
+        height: 2160,
+        refresh_hz: 60,
+        x: 0,
+        y: 0,
+        is_primary: true,
+        is_virtual: false,
+        scale_percent: 150,
+        dpi_scale_percent: 150,
+    };
+
+    // 4K Balanced (4:2:0): effective_max = 160_000, min = 2_000 -> initial = 81_000 kbps
+    let balanced = StreamProfile::balanced();
+    let neg_balanced = negotiate_stream_for_display(
+        &balanced,
+        None,
+        &caps_4k,
+        &caps_4k,
+        std::slice::from_ref(&display_4k),
+        Some(0),
+    );
+    assert_eq!(neg_balanced.width, 3840);
+    assert_eq!(neg_balanced.height, 2160);
+    assert_eq!(neg_balanced.initial_bitrate_kbps, 81_000);
+
+    // 4K OfficeTrueColor (4:4:4): effective_max = 200_000, min = 4_000 -> initial = 102_000 kbps
+    let office = StreamProfile::office_true_color();
+    let neg_office = negotiate_stream_for_display(
+        &office,
+        None,
+        &caps_4k,
+        &caps_4k,
+        std::slice::from_ref(&display_4k),
+        Some(0),
+    );
+    assert_eq!(neg_office.initial_bitrate_kbps, 102_000);
+
+    // Custom 固定码率档位（min=5_000, max=30_000）不受分辨率提档影响 -> initial = 17_500 kbps
+    let mut custom = StreamProfile::balanced();
+    custom.quality_preset = QualityPreset::Custom;
+    custom.min_bitrate_kbps = 5_000;
+    custom.max_bitrate_kbps = 30_000;
+    let neg_custom = negotiate_stream_for_display(
+        &custom,
+        None,
+        &caps_4k,
+        &caps_4k,
+        &[display_4k],
+        Some(0),
+    );
+    assert_eq!(neg_custom.initial_bitrate_kbps, 17_500);
+}
+
+/// 回归测试：`PinRotationPolicy` 按周期过期自动轮换、且在 `PerSession` 单次消费后立即补发新 PIN，
+/// 杜绝默认 30 分钟后静默永久失效。
+#[test]
+fn pin_rotation_policy_auto_refreshes_expired_and_consumed_pins() {
+    use nndesk_domain::PinRotationPolicy;
+
+    let mut policy = AccessPolicy {
+        pin_rotation: PinRotationPolicy::EveryMinutes(1),
+        ..AccessPolicy::default()
+    };
+    let host = HostSessionOrchestrator::new(
+        policy.clone(),
+        HostSessionConfig {
+            host_name: "Pin-Host".to_owned(),
+            host_os: DeviceOs::Windows,
+            capabilities: CodecCapabilities::baseline(),
+            displays: Vec::new(),
+            default_profile: StreamProfile::balanced(),
+        },
+        Arc::new(DefaultHostAuthVerifier),
+        None,
+    )
+    .expect("host orchestrator");
+
+    let t0 = Utc::now();
+    let pin1 = host
+        .rotate_temporary_pin_with_policy([1, 2, 3, 4, 5, 6, 7, 8], t0)
+        .expect("initial policy pin");
+    assert_eq!(pin1.expires_at(), t0 + ChronoDuration::seconds(60));
+
+    // 未过期期间保持原 PIN 不抖动。
+    let same = host
+        .ensure_fresh_temporary_pin([9, 9, 9, 9, 9, 9, 9, 9], t0 + ChronoDuration::seconds(30))
+        .expect("still active pin");
+    assert_eq!(same.code(), pin1.code());
+
+    // 超过 60 秒后自动按策略签发全新有效 PIN。
+    let rotated = host
+        .ensure_fresh_temporary_pin([9, 8, 7, 6, 5, 4, 3, 2], t0 + ChronoDuration::seconds(61))
+        .expect("auto rotated pin");
+    assert_ne!(rotated.code(), pin1.code());
+    assert!(rotated.is_active(t0 + ChronoDuration::seconds(90)));
+
+    // 切换至 PerSession：单次 PIN 到期/缺失后同样由 ensure_fresh_temporary_pin 自动签发。
+    policy.pin_rotation = PinRotationPolicy::PerSession;
+    host.update_access_policy(policy).expect("update policy");
+    let per_sess = host
+        .rotate_temporary_pin_with_policy([4, 4, 4, 4, 4, 4, 4, 4], t0)
+        .expect("per-session pin");
+    assert!(per_sess.is_active(t0 + ChronoDuration::seconds(10)));
+}
+
+struct DelayedLanPromoteTransport {
+    inner: Box<dyn nndesk_application::ports::transport::PeerTransport>,
+    started_at: std::time::Instant,
+    promote_after: Option<Duration>,
+}
+
+#[async_trait::async_trait]
+impl nndesk_application::ports::transport::PeerTransport for DelayedLanPromoteTransport {
+    fn remote_endpoint_id(&self) -> EndpointIdentity {
+        self.inner.remote_endpoint_id()
+    }
+    fn stats(&self) -> nndesk_application::ports::transport::PeerConnectionStats {
+        let mut s = self.inner.stats();
+        s.path_kind = match self.promote_after {
+            Some(delay) if self.started_at.elapsed() >= delay => {
+                nndesk_domain::TransportPathKind::DirectLan
+            }
+            _ => nndesk_domain::TransportPathKind::Relay,
+        };
+        s
+    }
+    async fn send_control(&self, msg: &nndesk_protocol::ControlMessage) -> Result<(), AppError> {
+        self.inner.send_control(msg).await
+    }
+    async fn recv_control(&self) -> Result<Option<nndesk_protocol::ControlMessage>, AppError> {
+        self.inner.recv_control().await
+    }
+    async fn send_datagram(&self, pkt: &nndesk_protocol::DatagramPacket) -> Result<(), AppError> {
+        self.inner.send_datagram(pkt).await
+    }
+    async fn recv_datagram(&self) -> Result<Option<nndesk_protocol::DatagramPacket>, AppError> {
+        self.inner.recv_datagram().await
+    }
+    async fn send_video_frame(
+        &self,
+        header: &nndesk_protocol::VideoFrameHeader,
+        payload: &[u8],
+    ) -> Result<(), AppError> {
+        self.inner.send_video_frame(header, payload).await
+    }
+    async fn recv_video_frame(
+        &self,
+    ) -> Result<Option<nndesk_application::ports::transport::IncomingVideoFrame>, AppError> {
+        self.inner.recv_video_frame().await
+    }
+    async fn open_bulk_stream(
+        &self,
+        kind: nndesk_protocol::BulkChannelKind,
+    ) -> Result<Box<dyn nndesk_application::ports::transport::BulkStream>, AppError> {
+        self.inner.open_bulk_stream(kind).await
+    }
+    async fn accept_bulk_stream(
+        &self,
+    ) -> Result<
+        Option<(
+            nndesk_protocol::BulkChannelKind,
+            Box<dyn nndesk_application::ports::transport::BulkStream>,
+        )>,
+        AppError,
+    > {
+        self.inner.accept_bulk_stream().await
+    }
+    async fn close(&self, reason: &str, deadline: std::time::Instant) -> Result<(), AppError> {
+        self.inner.close(reason, deadline).await
+    }
+}
+
+/// 回归测试：开启「局域网免密直连」时，即便入站首包在 Relay 上到达、90ms 后才提升为 DirectLan，
+/// 宿主机也能等待路径提升并放行免密直连；若始终停留在 Relay 则仍严格拒绝。
+#[tokio::test]
+async fn lan_passwordless_waits_for_iroh_direct_lan_promotion_and_still_blocks_pure_relay() {
+    let viewer_id = peer_id("lan-neighbor");
+    let host_id = peer_id("lan-host");
+    let (viewer_ep, host_ep) = MemoryEndpoint::pair(viewer_id, host_id.clone());
+
+    let policy = AccessPolicy {
+        allow_incoming: true,
+        allow_lan_passwordless: true,
+        ..AccessPolicy::default()
+    };
+    let host = Arc::new(
+        HostSessionOrchestrator::new(
+            policy,
+            HostSessionConfig {
+                host_name: "LAN-Host".to_owned(),
+                host_os: DeviceOs::Windows,
+                capabilities: CodecCapabilities::baseline(),
+                displays: Vec::new(),
+                default_profile: StreamProfile::balanced(),
+            },
+            Arc::new(DefaultHostAuthVerifier),
+            None,
+        )
+        .expect("host"),
+    );
+
+    // 1. 首包 Relay -> 90ms 后升级 DirectLan：应成功通过局域网免密直连
+    let host_c = Arc::clone(&host);
+    let host_ep_c = Arc::clone(&host_ep);
+    let h1 = tokio::spawn(async move {
+        let incoming = host_ep_c.accept().await.expect("accept");
+        let wrapped = Box::new(DelayedLanPromoteTransport {
+            inner: incoming,
+            started_at: std::time::Instant::now(),
+            promote_after: Some(Duration::from_millis(90)),
+        });
+        host_c
+            .handle_incoming_peer(
+                wrapped,
+                Utc::now(),
+                ShutdownDeadline::from_timeout(Duration::from_secs(4)),
+            )
+            .await
+    });
+
+    let viewer1 = ViewerSessionOrchestrator::new(
+        viewer_ep.clone(),
+        host_id.clone(),
+        None,
+        AccessMode::FullControl,
+        StreamProfile::balanced(),
+    )
+    .expect("viewer1");
+    let v1_res = viewer1
+        .connect(
+            ViewerConnectRequest {
+                target: PeerAddress::from_endpoint(host_id.clone()),
+                device_id: None,
+                access_mode: AccessMode::FullControl,
+                profile: StreamProfile::balanced(),
+                auth_method: AuthMethod::TrustedPeerKey,
+                credential: b"trusted-peer".to_vec(),
+                capabilities: CodecCapabilities::baseline(),
+                client_name: "Neighbor".to_owned(),
+                client_os: DeviceOs::Windows,
+            },
+            ShutdownDeadline::from_timeout(Duration::from_secs(4)),
+        )
+        .await;
+    assert!(v1_res.is_ok(), "延迟提升为 DirectLan 后局域网免密应成功：{v1_res:?}");
+    let h1_res = h1.await.expect("join h1");
+    assert!(h1_res.is_ok(), "宿主机应接受局域网免密会话：{h1_res:?}");
+
+    // 2. 始终停留在 Relay（公网中继）：即使开了 allow_lan_passwordless 也必须拒绝
+    let host_c2 = Arc::clone(&host);
+    let host_ep_c2 = Arc::clone(&host_ep);
+    let h2 = tokio::spawn(async move {
+        let incoming = host_ep_c2.accept().await.expect("accept 2");
+        let wrapped = Box::new(DelayedLanPromoteTransport {
+            inner: incoming,
+            started_at: std::time::Instant::now(),
+            promote_after: None,
+        });
+        host_c2
+            .handle_incoming_peer(
+                wrapped,
+                Utc::now(),
+                ShutdownDeadline::from_timeout(Duration::from_secs(4)),
+            )
+            .await
+    });
+    let viewer2 = ViewerSessionOrchestrator::new(
+        viewer_ep.clone(),
+        host_id.clone(),
+        None,
+        AccessMode::FullControl,
+        StreamProfile::balanced(),
+    )
+    .expect("viewer2");
+    let v2_res = viewer2
+        .connect(
+            ViewerConnectRequest {
+                target: PeerAddress::from_endpoint(host_id.clone()),
+                device_id: None,
+                access_mode: AccessMode::FullControl,
+                profile: StreamProfile::balanced(),
+                auth_method: AuthMethod::TrustedPeerKey,
+                credential: b"trusted-peer".to_vec(),
+                capabilities: CodecCapabilities::baseline(),
+                client_name: "RelayPeer".to_owned(),
+                client_os: DeviceOs::Windows,
+            },
+            ShutdownDeadline::from_timeout(Duration::from_secs(4)),
+        )
+        .await;
+    assert!(
+        matches!(v2_res, Err(AppError::AuthFailed(_))),
+        "纯 Relay 连接绝不允许走局域网免密直连：{v2_res:?}"
+    );
+    let _ = h2.await;
+}

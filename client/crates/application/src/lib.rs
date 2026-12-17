@@ -1,0 +1,79 @@
+//! NNDesk 应用层：全部出站端口 Trait、共享异步任务执行器、有界关闭截止时间、纯 Rust 终端网格与核心用例编排器。
+//!
+//! 本层严禁依赖具体网络/媒体/存储/UI 适配器，供 `nndesk-ui`、`nndesk-desktop` 与 `nndesk-host` 面向契约协作。
+//!
+//! @author kongweiguang
+
+pub mod directory;
+pub mod error;
+pub mod executor;
+pub mod fork;
+pub mod host;
+pub mod ports;
+pub mod tools;
+pub mod viewer;
+
+pub use directory::{DeviceDirectoryService, ShareTicket};
+pub use error::{
+    AppError, format_host_media_start_failure, is_graphics_capture_unsupported_reason,
+    is_windows_access_denied_reason, strip_redundant_media_error_prefix,
+};
+pub use executor::{ApplicationTaskExecutor, ShutdownDeadline, TaskHandle, TokioTaskExecutor};
+pub use host::{
+    AUTO_VIRTUAL_DISPLAY_SLOT, AssistAuthMode, ColorFormatArbitration, DefaultHostAuthVerifier,
+    HostAuthVerifier, HostSessionConfig, HostSessionOrchestrator, HostSessionRecord,
+    SessionTopologySyncState, SessionVirtualDisplaySlots, apply_software_codec_clamp,
+    negotiate_stream_for_display, negotiate_stream_parameters, resolve_color_and_hdr_exclusivity,
+    resolve_h264_profile_hint,
+};
+pub use nndesk_domain::{
+    AiPromptRole, AudioDeviceBrief, DOMESTIC_STUN_HOSTS, DiagHealthLevel, LinkDiagReport,
+    LinkDiagnosis, LinkPathMode, LinkQualityVerdict, LinkRootCause, LocalEnvDiagnosis,
+    LocalEnvStatus, MAX_EXTEND_VIRTUAL_DISPLAYS, MAX_PERSISTENT_TERMINAL_SESSIONS,
+    MAX_STREAM_BITRATE_KBPS, MAX_TOTAL_DISPLAYS, NNDESK_DIRECT_PROCESS_NAMES, NatTopologyKind,
+    P2pUpgradePhase, PeerNetEnvSnapshot, ProxyDirectTargets, ProxyRuleFlavor, RttStats,
+    TerminalSessionInfo, VirtualDisplayMode, build_ai_troubleshoot_prompt, build_fake_ip_filter,
+    build_local_ai_troubleshoot_prompt, build_proxy_direct_rules, char_pinyin,
+    collect_direct_targets, compute_rtt_stats, diagnose_link, diagnose_local_env,
+    evaluate_link_quality, ipv6_status_note, matches_app_query, throughput_mbps, to_pinyin_full,
+    to_pinyin_initials,
+};
+pub use nndesk_protocol::{
+    AppCatalogEntryV2, AuthMethod, AuthProof, BulkChannelKind, BulkFrame, ClipboardPayload,
+    CodecCapabilities, ControlMessage, CursorShapeUpdate, DisplayDescriptor, DisplayModeDescriptor,
+    FEAT_APPS_CATALOG_V2, FEAT_DIAG_PROBE, FEAT_GAMEPAD_PASSTHROUGH, FEAT_LIVE_THUMBNAIL,
+    FEAT_MOBILE_VIEWPORT_FIT, FEAT_REMOTE_FILE_OFFER, FEAT_REMOTE_PRINT, FEAT_WEBRTC_SIGNAL,
+    FEAT_WHITEBOARD_ANNOTATION, FileBrowserFrame, HostPlatformCapabilities, IdrReason,
+    InstalledAppDescriptor, KNOWN_FEATURE_BITS, KeyState, MAX_DIAG_PROBE_PAYLOAD_BYTES,
+    MAX_REMOTE_PRINT_PAYLOAD_BYTES, MAX_THUMBNAIL_BYTES, MAX_WHITEBOARD_STROKE_POINTS,
+    MacKeyMapping, MacKeyboardLayout, MacModifierTarget, MobileViewportFitParams, ModifierFlags,
+    ModifierMappingPolicy, MouseButton, NormalizedCoord, OfferedRemoteFile, PROTOCOL_VERSION,
+    PeerCapabilitiesExtInfo, ReliableInputEvent, RemoteFsEntry, RemoteFsEntryKind,
+    RemotePowerAction, RemoteTerminalFrame, StreamNegotiation, SystemControlKind,
+    WEBRTC_BULK_MUX_PREFIX_SIZE, WEBRTC_CHUNK_HEADER_SIZE, WEBRTC_DC_BULK, WEBRTC_DC_CTRL,
+    WEBRTC_DC_MEDIA, WEBRTC_MAX_CHUNK_BYTES, WEBRTC_MAX_CHUNK_PAYLOAD, WEBRTC_MAX_MESSAGE_BYTES,
+    WebRtcChannelKind, WebRtcChunkHeader, WebRtcReassembler, WebRtcSignalKind, WhiteboardEvent,
+    WhiteboardPoint, WhiteboardToolKind, WinScancode, compute_auth_proof_digest,
+    compute_frame_delay_ms, decode_webrtc_bulk_mux, encode_webrtc_bulk_mux,
+    fill_xorshift64_payload, hid, split_webrtc_message, xorshift64_payload,
+};
+pub use ports::{
+    audio::AudioEndpointPort,
+    storage::{
+        clean_peer_display_name, clean_peer_display_name_for_os, default_device_display_name,
+        is_placeholder_device_name,
+    },
+    system::MobileViewportFitOutcome,
+    terminal::{PersistentTerminalPort, TerminalOutputChunk},
+    update::{UpdatePhase, UpdateStatusSnapshot, normalize_version_tag},
+    window_capture::*,
+};
+pub use tools::{
+    ClipboardDelivery, DEFAULT_SCROLLBACK_LINES, FileTransferService, PortForwardService,
+    SendBytesOptions, TerminalCell, TerminalCellFlags, TerminalColor, TerminalCursor,
+    TerminalScreenGrid, clipboard_payload_len, deliver_clipboard_control,
+};
+pub use viewer::{
+    OLD_TRANSPORT_MICRO_TIMEOUT, ViewerConnectRequest, ViewerSessionOrchestrator,
+    ViewerSessionSnapshot,
+};

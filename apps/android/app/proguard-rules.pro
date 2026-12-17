@@ -1,0 +1,2 @@
+-keep class com.fulldesk.app.nativebridge.** { *; }
+-keep interface com.fulldesk.app.nativebridge.** { *; }

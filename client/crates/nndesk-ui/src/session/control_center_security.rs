@@ -1,0 +1,308 @@
+//! 控制中心「安全」分页：隐私防窥模式三段直选（关闭 / 隐私黑屏 / 关闭物理屏）、
+//! 锁定远端键鼠、静音远端扬声器、断开后自动锁屏/恢复音量及快捷安全指令 `Ctrl+Alt+Del`。
+//!
+//! @author kongweiguang
+
+use gpui_kit::{AnyElement, Context, SharedString, assets::IconName, div, prelude::*, px};
+use nndesk_domain::{DeviceOs, PrivacyScreenMode};
+
+use crate::{
+    session::{
+        RemoteSessionView,
+        capabilities::{BannerTone, SessionFeature},
+        control_center_kit::{
+            AppleSwitchRowSpec, apple_action_button, apple_group_card, apple_section_header,
+            apple_segment_item, apple_segmented_trough, apple_switch_row,
+        },
+        input_bridge::{LocalShortcutAction, format_local_shortcut},
+    },
+    theme::ThemeTokens,
+};
+
+/// 生成隐私防窥模式卡片底部的可读状态与行为说明（纯函数，便于外置回归测试校验双平台真熄屏与回退口径）。
+///
+/// 设计原因：
+/// - `MonitorPowerOff` 在 Windows 已升级为「虚拟屏接管 + CCD 断开物理屏真熄屏（无驱动平滑回退纯黑幕布）」，
+///   在 macOS 已升级为「两阶段零泄密防捕获黑幕 + 全黑 Gamma 真熄屏」；
+/// - 统一以宿主机真实下发的 `HostPlatformCapabilities`（防窥与虚拟屏能力）与 `remote_os` 给出诚实、清晰、
+///   含物理紧急退出快捷键（`Ctrl+Alt+P` / `⌃⌥P`）的人性化说明。
+pub fn format_privacy_mode_hint(
+    mode: PrivacyScreenMode,
+    remote_os: Option<DeviceOs>,
+    supports_virtual_display: bool,
+    privacy_supported: bool,
+    privacy_pending: bool,
+    disabled_reason: Option<&str>,
+) -> String {
+    if !privacy_supported {
+        return disabled_reason
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("远端暂不支持防窥模式")
+            .to_owned();
+    }
+    if privacy_pending {
+        return "正在等待被控端确认防窥模式切换…".to_owned();
+    }
+    match (mode, remote_os) {
+        (PrivacyScreenMode::Off, Some(DeviceOs::Windows)) if supports_virtual_display => {
+            "「关闭物理屏」由虚拟屏接管真熄屏，断连自动恢复；本机按 Ctrl+Alt+P 可紧急退出"
+                .to_owned()
+        }
+        (PrivacyScreenMode::Off, Some(DeviceOs::Windows)) => {
+            "「关闭物理屏」在未装虚拟屏驱动时将平滑回退为纯黑幕布；本机按 Ctrl+Alt+P 可紧急退出"
+                .to_owned()
+        }
+        (PrivacyScreenMode::Off, Some(DeviceOs::MacOs)) => {
+            "「关闭物理屏」启用零泄密黑幕与全黑 Gamma 真熄屏；本机按 ⌃⌥P 可紧急退出".to_owned()
+        }
+        (PrivacyScreenMode::Off, _) => {
+            "开启后可遮挡远端屏幕防旁窥；「关闭物理屏」优先真熄屏，不支持时平滑回退黑幕布"
+                .to_owned()
+        }
+        (PrivacyScreenMode::BlackoutCurtain, Some(DeviceOs::MacOs)) => {
+            "已开启防捕获隐私黑屏，仅你可见桌面；本机按 ⌃⌥P 可紧急退出并锁屏".to_owned()
+        }
+        (PrivacyScreenMode::BlackoutCurtain, _) => {
+            "已开启防捕获隐私黑屏，仅你可见桌面；本机按 Ctrl+Alt+P 可紧急退出并锁屏".to_owned()
+        }
+        (PrivacyScreenMode::MonitorPowerOff, Some(DeviceOs::Windows))
+            if supports_virtual_display =>
+        {
+            "已由虚拟屏接管并真断开物理屏输出，断连自动点亮；本机按 Ctrl+Alt+P 可紧急退出"
+                .to_owned()
+        }
+        (PrivacyScreenMode::MonitorPowerOff, Some(DeviceOs::Windows)) => {
+            "未装虚拟屏驱动，已平滑回退纯黑防窥幕布（安装驱动后可真断物理屏输出）".to_owned()
+        }
+        (PrivacyScreenMode::MonitorPowerOff, Some(DeviceOs::MacOs)) => {
+            "已启用全黑 Gamma 真熄屏与防捕获黑幕，断连自动恢复；本机按 ⌃⌥P 可紧急退出".to_owned()
+        }
+        (PrivacyScreenMode::MonitorPowerOff, _) => {
+            "已开启物理屏真熄屏（无驱动时平滑回退黑幕布），断连后自动恢复".to_owned()
+        }
+    }
+}
+
+/// 渲染控制中心「安全」分页：高频隐私三态一步直选，彻底消除飞出子菜单。
+pub(crate) fn render_security_tab(
+    view: &RemoteSessionView,
+    theme: ThemeTokens,
+    cx: &mut Context<RemoteSessionView>,
+) -> AnyElement {
+    let privacy_cap = view.feature_capability(SessionFeature::PrivacyScreen);
+    let vd_cap = view.feature_capability(SessionFeature::VirtualDisplay);
+    let mute_cap = view.feature_capability(SessionFeature::HostMute);
+    let lock_cap = view.feature_capability(SessionFeature::LockRemoteInput);
+    let cad_cap = view.feature_capability(SessionFeature::CtrlAltDel);
+
+    let privacy_pending = view.control_ack.pending_privacy_screen.is_some();
+    let mute_pending = view.control_ack.pending_host_mute.is_some();
+    let lock_pending = view.control_ack.pending_remote_input_lock.is_some();
+    let privacy_mode = view.control_ack.privacy_mode;
+
+    let privacy_disabled = !privacy_cap.enabled || privacy_pending;
+    let privacy_reason = if privacy_pending {
+        "正在等待被控端确认防窥切换…".to_owned()
+    } else {
+        privacy_cap
+            .disabled_reason
+            .clone()
+            .unwrap_or_else(|| "远端暂不支持防窥模式".to_owned())
+    };
+    let privacy_status = if !privacy_cap.enabled {
+        privacy_cap.badge_or_default()
+    } else if privacy_pending {
+        "确认中…"
+    } else {
+        match privacy_mode {
+            PrivacyScreenMode::Off => "未开启",
+            PrivacyScreenMode::BlackoutCurtain => "隐私黑屏",
+            PrivacyScreenMode::MonitorPowerOff => "物理屏已关",
+        }
+    };
+
+    let mut privacy_trough = apple_segmented_trough(theme);
+    for (id, label, mode) in [
+        ("cc-sec-priv-off", "关闭", PrivacyScreenMode::Off),
+        (
+            "cc-sec-priv-curtain",
+            "隐私黑屏",
+            PrivacyScreenMode::BlackoutCurtain,
+        ),
+        (
+            "cc-sec-priv-poweroff",
+            "关闭物理屏",
+            PrivacyScreenMode::MonitorPowerOff,
+        ),
+    ] {
+        let reason = privacy_reason.clone();
+        privacy_trough = privacy_trough.child(apple_segment_item(
+            id,
+            label,
+            privacy_mode == mode,
+            privacy_disabled,
+            theme,
+            cx.listener(move |view, _, _, cx| {
+                if privacy_disabled {
+                    view.show_banner_with_tone(BannerTone::Info, reason.clone(), cx);
+                } else {
+                    view.set_privacy_mode(mode, cx);
+                }
+            }),
+        ));
+    }
+
+    let privacy_hint = format_privacy_mode_hint(
+        privacy_mode,
+        view.snapshot.remote_os,
+        vd_cap.enabled,
+        privacy_cap.enabled,
+        privacy_pending,
+        privacy_cap.disabled_reason.as_deref(),
+    );
+
+    let privacy_card = apple_group_card(theme)
+        .child(apple_section_header(
+            theme,
+            "隐私防窥模式",
+            Some(SharedString::from(privacy_status)),
+        ))
+        .child(privacy_trough)
+        .child(
+            div()
+                .px(px(2.0))
+                .text_size(px(11.0))
+                .line_height(px(15.0))
+                .text_color(theme.muted)
+                .child(privacy_hint),
+        );
+
+    let lock_reason = if lock_pending {
+        "正在等待被控端确认键鼠锁定状态…".to_owned()
+    } else {
+        lock_cap
+            .disabled_reason
+            .clone()
+            .unwrap_or_else(|| "远端不支持锁定本地键鼠".to_owned())
+    };
+    let mute_reason = if mute_pending {
+        "正在等待被控端确认静音切换…".to_owned()
+    } else {
+        mute_cap
+            .disabled_reason
+            .clone()
+            .unwrap_or_else(|| "远端不支持静音外放".to_owned())
+    };
+
+    let switches_card = apple_group_card(theme)
+        .child(apple_section_header(theme, "会话防护开关", None))
+        .child(apple_switch_row(
+            AppleSwitchRowSpec {
+                id: "cc-sec-lock-input",
+                label: SharedString::from("锁定远端键鼠"),
+                subtitle: Some(SharedString::from(if lock_pending {
+                    "正在等待被控端确认…"
+                } else {
+                    "屏蔽远端本地物理键鼠输入"
+                })),
+                checked: view.control_ack.remote_input_locked,
+                disabled: !lock_cap.enabled || lock_pending,
+                disabled_badge: (!lock_cap.enabled).then(|| lock_cap.badge_or_default()),
+            },
+            theme,
+            cx.listener(|view, _, _, cx| {
+                view.toggle_lock_remote_input(cx);
+            }),
+            Some(Box::new(cx.listener(move |view, _, _, cx| {
+                view.show_banner_with_tone(BannerTone::Info, lock_reason.clone(), cx);
+            }))),
+        ))
+        .child(apple_switch_row(
+            AppleSwitchRowSpec {
+                id: "cc-sec-host-mute",
+                label: SharedString::from("静音远端扬声器"),
+                subtitle: Some(SharedString::from(if mute_pending {
+                    "正在等待被控端确认…"
+                } else {
+                    "静默远端本机外放，不影响主控端收听声音"
+                })),
+                checked: view.control_ack.host_muted,
+                disabled: !mute_cap.enabled || mute_pending,
+                disabled_badge: (!mute_cap.enabled).then(|| mute_cap.badge_or_default()),
+            },
+            theme,
+            cx.listener(|view, _, _, cx| {
+                view.toggle_host_muted(cx);
+            }),
+            Some(Box::new(cx.listener(move |view, _, _, cx| {
+                view.show_banner_with_tone(BannerTone::Info, mute_reason.clone(), cx);
+            }))),
+        ))
+        .child(apple_switch_row(
+            AppleSwitchRowSpec {
+                id: "cc-sec-autolock",
+                label: SharedString::from("断开后自动锁屏"),
+                subtitle: Some(SharedString::from("结束远控时自动锁定远端系统桌面")),
+                checked: view.lock_on_disconnect,
+                disabled: false,
+                disabled_badge: None,
+            },
+            theme,
+            cx.listener(|view, checked: &bool, _, cx| {
+                view.set_lock_on_disconnect(*checked, cx);
+            }),
+            None,
+        ))
+        .child(apple_switch_row(
+            AppleSwitchRowSpec {
+                id: "cc-sec-restore-audio",
+                label: SharedString::from("断开后恢复远端音量"),
+                subtitle: None,
+                checked: view.control_ack.restore_host_audio,
+                disabled: false,
+                disabled_badge: None,
+            },
+            theme,
+            cx.listener(|view, checked: &bool, _, cx| {
+                view.set_restore_host_audio(*checked, cx);
+            }),
+            None,
+        ));
+
+    let cad_sc = format_local_shortcut(LocalShortcutAction::SendCtrlAltDel);
+    let cad_reason = cad_cap
+        .disabled_reason
+        .clone()
+        .unwrap_or_else(|| "远端不支持 Ctrl+Alt+Del 安全组合键".to_owned());
+    let cad_card = apple_group_card(theme)
+        .child(apple_section_header(
+            theme,
+            "快捷安全指令",
+            Some(SharedString::from(cad_sc)),
+        ))
+        .child(apple_action_button(
+            "cc-sec-cad",
+            Some(IconName::Shield),
+            "发送 Ctrl+Alt+Del",
+            false,
+            !cad_cap.enabled,
+            theme,
+            cx.listener(move |view, _, window, cx| {
+                if cad_cap.enabled {
+                    view.send_ctrl_alt_del(Some(window), cx);
+                } else {
+                    view.show_banner_with_tone(BannerTone::Info, cad_reason.clone(), cx);
+                }
+            }),
+        ));
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(privacy_card)
+        .child(switches_card)
+        .child(cad_card)
+        .into_any_element()
+}

@@ -1,0 +1,185 @@
+//! Windows 宿主机平台能力声明与真实 Win32 `SystemControlBackend` 实现子模块。
+//!
+//! @author kongweiguang
+
+use nndesk_application::ports::system::HostPlatformCapabilities;
+use nndesk_domain::PrivacyScreenMode;
+
+use crate::error::InfraError;
+
+/// Windows 系统策略注册表子键（`HKLM`），用于控制软件生成安全注意序列（`SendSAS`）。
+pub const WINDOWS_POLICIES_SYSTEM_SUBKEY: &str =
+    r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
+/// Windows 允许软件调用 `sas.dll!SendSAS` 的 DWORD 策略值名称。
+pub const SOFTWARE_SAS_GENERATION_VALUE: &str = "SoftwareSASGeneration";
+/// 位 0：允许 Windows 系统服务调用 `SendSAS(FALSE)`（`1`）。
+pub const SOFTWARE_SAS_ALLOW_SERVICES: u32 = 1;
+/// 位 1：允许轻松访问应用程序调用 `SendSAS(TRUE)`（`2`）。
+pub const SOFTWARE_SAS_ALLOW_EASE_OF_ACCESS: u32 = 2;
+/// 同时允许系统服务与轻松访问应用程序生成软件 SAS（`3`）。
+pub const SOFTWARE_SAS_ALLOW_ALL: u32 =
+    SOFTWARE_SAS_ALLOW_SERVICES | SOFTWARE_SAS_ALLOW_EASE_OF_ACCESS;
+
+/// 计算 `HKLM\...\Policies\System\SoftwareSASGeneration` 的最小权限幂等更新目标值。
+///
+/// 设计原因与取舍：
+/// - Windows Server 默认未配置或为 `0`，此时 `sas.dll!SendSAS(FALSE)` 返回 `void` 并被系统静默丢弃，
+///   导致主控端误报「已发送 Ctrl+Alt+Del」但锁屏界面无法弹出密码输入框；
+/// - `SendSAS(FALSE)` 要求位 0（`SOFTWARE_SAS_ALLOW_SERVICES = 1`）置位：
+///   - 当前值为 `1` 或 `3`（位 0 已置位）时返回 `None`，零冗余写注册表且绝不降级已有 `3`；
+///   - 为 `2`（仅允许轻松访问应用）时返回 `Some(3)` 保留既有授权；
+/// - 文档仅定义 `0..=3`，缺失、为 `0` 或越界损坏时一律修复为 `Some(1)`，
+///   不对任意 DWORD 按位合并，避免写入非法值或因位 0 已置位而漏修。
+pub const fn plan_software_sas_generation_update(current: Option<u32>) -> Option<u32> {
+    match current {
+        Some(SOFTWARE_SAS_ALLOW_SERVICES | SOFTWARE_SAS_ALLOW_ALL) => None,
+        Some(SOFTWARE_SAS_ALLOW_EASE_OF_ACCESS) => Some(SOFTWARE_SAS_ALLOW_ALL),
+        _ => Some(SOFTWARE_SAS_ALLOW_SERVICES),
+    }
+}
+
+/// 操作系统电源与安全控制底层后端抽象，生产使用 `WindowsSystemControlBackend`，测试注入零副作用桩。
+pub trait SystemControlBackend: Send + Sync {
+    /// 锁定当前交互式用户桌面（Win32 `LockWorkStation`）。
+    fn lock_screen(&self) -> Result<(), InfraError>;
+
+    /// 注销当前用户会话（Win32 `ExitWindowsEx(EWX_LOGOFF)`）。
+    fn sign_out(&self) -> Result<(), InfraError>;
+
+    /// 模拟安全注意序列 Ctrl+Alt+Del。
+    fn send_ctrl_alt_del(&self) -> Result<(), InfraError>;
+
+    /// 重启宿主机。
+    fn restart(&self) -> Result<(), InfraError>;
+
+    /// 关闭宿主机。
+    fn shutdown(&self) -> Result<(), InfraError>;
+
+    /// 锁定或解除锁定本机物理键鼠输入（Win32 `BlockInput`）。
+    fn set_remote_input_locked(&self, locked: bool) -> Result<(), InfraError>;
+
+    /// 开启或关闭隐私防窥黑屏。
+    fn set_privacy_screen(&self, enabled: bool) -> Result<(), InfraError>;
+
+    /// 精细切换被控端防窥模式（`Off` / `BlackoutCurtain` / `MonitorPowerOff`）。
+    fn set_privacy_mode(&self, mode: PrivacyScreenMode) -> Result<(), InfraError> {
+        self.set_privacy_screen(mode != PrivacyScreenMode::Off)
+    }
+
+    /// 开启或关闭宿主机默认音频输出设备的系统级静音，并返回变更前的原始静音状态。
+    fn set_host_audio_muted(&self, _muted: bool) -> Result<bool, InfraError> {
+        Err(InfraError::Unsupported {
+            feature: "host_audio_mute",
+            reason: "当前系统控制后端未实现宿主机扬声器静音控制".to_owned(),
+        })
+    }
+}
+
+/// 构造 Windows 宿主机真实平台能力声明。
+pub fn windows_host_capabilities(
+    is_elevated: bool,
+    has_virtual_display: bool,
+) -> HostPlatformCapabilities {
+    HostPlatformCapabilities {
+        supports_privacy_screen: true,
+        supports_lock_input: is_elevated,
+        supports_host_mute: true,
+        supports_virtual_display: has_virtual_display,
+        supports_ctrl_alt_del: is_elevated,
+        supports_system_audio: true,
+        supports_clipboard: true,
+        supports_mic_passthrough: true,
+        supports_voice_intercom: true,
+        supports_display_mode_switch: true,
+        supports_display_scale_switch: true,
+        supports_quick_launch: true,
+        supports_remote_terminal: true,
+        missing_permissions: Vec::new(),
+    }
+}
+
+/// 基于真实 Win32 API 的系统电源与安全控制后端。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WindowsSystemControlBackend;
+
+#[cfg(windows)]
+impl SystemControlBackend for WindowsSystemControlBackend {
+    fn lock_screen(&self) -> Result<(), InfraError> {
+        crate::platform::win_power_win32::lock_workstation()
+    }
+
+    fn sign_out(&self) -> Result<(), InfraError> {
+        crate::platform::win_power_win32::sign_out_session()
+    }
+
+    fn send_ctrl_alt_del(&self) -> Result<(), InfraError> {
+        crate::platform::win_power_win32::send_sas_ctrl_alt_del()
+    }
+
+    fn restart(&self) -> Result<(), InfraError> {
+        crate::platform::win_power_win32::initiate_power_transition(true)
+    }
+
+    fn shutdown(&self) -> Result<(), InfraError> {
+        crate::platform::win_power_win32::initiate_power_transition(false)
+    }
+
+    fn set_remote_input_locked(&self, locked: bool) -> Result<(), InfraError> {
+        crate::platform::win_power_win32::set_block_input(locked)
+    }
+
+    fn set_privacy_screen(&self, enabled: bool) -> Result<(), InfraError> {
+        self.set_privacy_mode(if enabled {
+            PrivacyScreenMode::BlackoutCurtain
+        } else {
+            PrivacyScreenMode::Off
+        })
+    }
+
+    fn set_privacy_mode(&self, mode: PrivacyScreenMode) -> Result<(), InfraError> {
+        crate::platform::win_privacy_curtain::set_windows_privacy_mode(mode)
+    }
+
+    fn set_host_audio_muted(&self, muted: bool) -> Result<bool, InfraError> {
+        crate::platform::win_power_win32::set_default_render_audio_muted(muted)
+    }
+}
+
+#[cfg(not(windows))]
+impl SystemControlBackend for WindowsSystemControlBackend {
+    fn lock_screen(&self) -> Result<(), InfraError> {
+        Err(unsupported_platform_error("lock_screen"))
+    }
+
+    fn sign_out(&self) -> Result<(), InfraError> {
+        Err(unsupported_platform_error("sign_out"))
+    }
+
+    fn send_ctrl_alt_del(&self) -> Result<(), InfraError> {
+        Err(unsupported_platform_error("send_ctrl_alt_del"))
+    }
+
+    fn restart(&self) -> Result<(), InfraError> {
+        Err(unsupported_platform_error("restart"))
+    }
+
+    fn shutdown(&self) -> Result<(), InfraError> {
+        Err(unsupported_platform_error("shutdown"))
+    }
+
+    fn set_remote_input_locked(&self, _locked: bool) -> Result<(), InfraError> {
+        Err(unsupported_platform_error("lock_remote_input"))
+    }
+
+    fn set_privacy_screen(&self, _enabled: bool) -> Result<(), InfraError> {
+        Err(unsupported_platform_error("privacy_screen"))
+    }
+}
+
+#[cfg(not(windows))]
+fn unsupported_platform_error(action: &'static str) -> InfraError {
+    InfraError::SystemControl {
+        action,
+        reason: "当前非 Windows 平台暂不支持该远端电源/安全系统控制操作".to_owned(),
+    }
+}

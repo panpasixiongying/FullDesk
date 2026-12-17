@@ -1,0 +1,394 @@
+# @author kongweiguang
+name: NNDesk Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v0.1.2)"
+        required: true
+        type: string
+      release_notes:
+        description: "Optional extra Markdown release notes"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  preflight:
+    name: Preflight release checks
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+
+    steps:
+      - name: Resolve and validate release tag format
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$REF_NAME"
+          fi
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag format: '$TAG' (expected ^v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$)" >&2
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - name: Verify Cargo.toml workspace version matches release tag
+        shell: bash
+        env:
+          EXPECTED_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import tomllib
+          from pathlib import Path
+
+          expected = os.environ["EXPECTED_VERSION"]
+          cargo_toml = Path("Cargo.toml")
+          with cargo_toml.open("rb") as fh:
+              data = tomllib.load(fh)
+          actual = data.get("workspace", {}).get("package", {}).get("version")
+          if actual != expected:
+              raise SystemExit(
+                  f"Cargo.toml [workspace.package].version ({actual!r}) does not match release tag version ({expected!r})"
+              )
+          print(f"Verified workspace version matches release tag: {actual}")
+          PY
+
+      - name: Verify NNDESK_UPDATE_PUBLIC_KEY_BASE64 repository variable
+        shell: bash
+        env:
+          NNDESK_UPDATE_PUBLIC_KEY_BASE64: ${{ vars.NNDESK_UPDATE_PUBLIC_KEY_BASE64 }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64
+          import os
+
+          raw = os.environ.get("NNDESK_UPDATE_PUBLIC_KEY_BASE64", "").strip()
+          if not raw:
+              raise SystemExit(
+                  "Repository variable NNDESK_UPDATE_PUBLIC_KEY_BASE64 is missing or empty"
+              )
+          try:
+              decoded = base64.b64decode(raw, validate=True)
+          except ValueError as error:
+              raise SystemExit(
+                  f"NNDESK_UPDATE_PUBLIC_KEY_BASE64 is not valid Base64: {error}"
+              ) from error
+          if len(decoded) != 32:
+              raise SystemExit(
+                  f"NNDESK_UPDATE_PUBLIC_KEY_BASE64 must decode to exactly 32 bytes, got {len(decoded)}"
+              )
+          print("Verified NNDESK_UPDATE_PUBLIC_KEY_BASE64 decodes to 32-byte Ed25519 public key")
+          PY
+
+      - name: Verify update manifest generator self-tests
+        shell: bash
+        run: python3 scripts/test-create-update-manifest.py
+
+      - name: Verify release notes generator self-tests
+        shell: bash
+        run: python3 scripts/test-generate-release-notes.py
+
+  build:
+    name: Build & Package (${{ matrix.platform }} / ${{ matrix.target }})
+    needs: preflight
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            platform: windows-x86_64
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            platform: macos-aarch64
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            platform: linux-x86_64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.preflight.outputs.tag }}
+
+      - name: Install Linux system and packaging dependencies
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            nasm \
+            file \
+            patchelf \
+            desktop-file-utils \
+            squashfs-tools \
+            libasound2-dev \
+            libx11-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libvulkan-dev \
+            libegl-dev \
+            libgbm-dev \
+            libdrm-dev \
+            libssl-dev
+          curl -fsSL --retry 3 --retry-delay 2 -o "$RUNNER_TEMP/appimagetool" \
+            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+          chmod 0755 "$RUNNER_TEMP/appimagetool"
+
+      - name: Install pinned Inno Setup 6 on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: choco install innosetup --version=6.7.1 -y --no-progress
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        shell: bash
+        run: |
+          rustup toolchain install --no-self-update
+          rustup target add "${{ matrix.target }}"
+          rustc -Vv
+          cargo -V
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Export compile-time updater public key
+        shell: bash
+        env:
+          UPDATE_PUBLIC_KEY_BASE64: ${{ vars.NNDESK_UPDATE_PUBLIC_KEY_BASE64 }}
+        run: |
+          set -euo pipefail
+          KEY="$(printf '%s' "$UPDATE_PUBLIC_KEY_BASE64" | tr -d '\r\n ')"
+          if [[ -z "$KEY" ]]; then
+            echo "NNDESK_UPDATE_PUBLIC_KEY_BASE64 repository variable is empty" >&2
+            exit 1
+          fi
+          echo "NNDESK_UPDATE_PUBLIC_KEY_BASE64=$KEY" >> "$GITHUB_ENV"
+
+      - name: Build release binaries
+        shell: bash
+        run: |
+          cargo build --locked --release --target "${{ matrix.target }}" -p nndesk-desktop -p nndesk-host
+
+      - name: Package and smoke-test Windows Inno Setup installer
+        if: matrix.platform == 'windows-x86_64'
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
+          VDD_DRIVER_URL: ${{ vars.NNDESK_VDD_DRIVER_URL }}
+          VDD_DRIVER_SHA256: ${{ vars.NNDESK_VDD_DRIVER_SHA256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $packageArgs = @(
+            '-NoProfile',
+            '-File', 'scripts/package-windows-installer.ps1',
+            '-Version', $env:RELEASE_VERSION,
+            '-Target', '${{ matrix.target }}',
+            '-OutputDirectory', 'dist'
+          )
+
+          $hasUrl = -not [string]::IsNullOrWhiteSpace($env:VDD_DRIVER_URL)
+          $hasSha = -not [string]::IsNullOrWhiteSpace($env:VDD_DRIVER_SHA256)
+          if ($hasUrl -xor $hasSha) {
+            throw 'NNDESK_VDD_DRIVER_URL and NNDESK_VDD_DRIVER_SHA256 must both be configured together so external drivers are always SHA-256 verified.'
+          }
+          if ($hasUrl -and $hasSha) {
+            $driverUrl = $env:VDD_DRIVER_URL.Trim()
+            if (-not $driverUrl.StartsWith('https://', [StringComparison]::OrdinalIgnoreCase)) {
+              throw "NNDESK_VDD_DRIVER_URL must use HTTPS: $driverUrl"
+            }
+            $driverZip = Join-Path $env:RUNNER_TEMP 'mttvdd-driver.zip'
+            $driverExtractDir = Join-Path $env:RUNNER_TEMP 'mttvdd-driver'
+            Invoke-WebRequest -Uri $driverUrl -OutFile $driverZip
+            $actualSha = (Get-FileHash -LiteralPath $driverZip -Algorithm SHA256).Hash.ToLowerInvariant()
+            $expectedSha = $env:VDD_DRIVER_SHA256.Trim().ToLowerInvariant()
+            if ($actualSha -ne $expectedSha) {
+              throw "Pinned VDD driver archive SHA-256 mismatch: expected=$expectedSha, actual=$actualSha"
+            }
+            if (Test-Path -LiteralPath $driverExtractDir) {
+              Remove-Item -LiteralPath $driverExtractDir -Recurse -Force
+            }
+            Expand-Archive -LiteralPath $driverZip -DestinationPath $driverExtractDir -Force
+            $packageArgs += @('-DriverSourceDir', $driverExtractDir)
+          }
+
+          pwsh @packageArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pwsh -NoProfile -File scripts/smoke-windows-installer.ps1 `
+            -Installer "dist/nnDesk-v$env:RELEASE_VERSION-windows-x86_64-setup.exe" `
+            -ExpectedVersion $env:RELEASE_VERSION
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package and smoke-test macOS DMG and updater archive
+        if: matrix.platform == 'macos-aarch64'
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          bash scripts/package-macos-dmg.sh "$RELEASE_VERSION" dist "${{ matrix.target }}"
+          bash scripts/smoke-macos-dmg.sh \
+            "dist/nnDesk-v${RELEASE_VERSION}-macos-aarch64.dmg" \
+            "dist/nnDesk-v${RELEASE_VERSION}-macos-aarch64.app.tar.gz" \
+            "$RELEASE_VERSION"
+
+      - name: Package and smoke-test Linux AppImage and DEB
+        if: matrix.platform == 'linux-x86_64'
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
+          APPIMAGETOOL: ${{ runner.temp }}/appimagetool
+        run: |
+          set -euo pipefail
+          bash scripts/package-linux-installers.sh "$RELEASE_VERSION" dist "${{ matrix.target }}"
+          bash scripts/smoke-linux-installers.sh \
+            "dist/nnDesk-v${RELEASE_VERSION}-linux-x86_64.AppImage" \
+            "dist/nnDesk-v${RELEASE_VERSION}-linux-x86_64.deb" \
+            "$RELEASE_VERSION"
+
+      - name: Upload platform installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [preflight, build]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.preflight.outputs.tag }}
+          # 发布说明需要按上一个发布 tag 计算提交区间，必须拉取完整历史与 tags。
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate release notes and updater summary
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
+          EXTRA_NOTES: ${{ inputs.release_notes }}
+        run: |
+          set -euo pipefail
+          python3 scripts/generate-release-notes.py \
+            --tag "$RELEASE_TAG" \
+            --version "$RELEASE_VERSION" \
+            --extra-notes "$EXTRA_NOTES" \
+            --out release-notes.md \
+            --summary-out release-summary.txt
+          cat release-notes.md
+
+      - name: Generate and self-verify signed update manifest
+        shell: bash
+        env:
+          NNDESK_UPDATE_PRIVATE_KEY: ${{ secrets.NNDESK_UPDATE_PRIVATE_KEY }}
+          NNDESK_UPDATE_PUBLIC_KEY_BASE64: ${{ vars.NNDESK_UPDATE_PUBLIC_KEY_BASE64 }}
+          RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$NNDESK_UPDATE_PRIVATE_KEY" ]]; then
+            echo "Secret NNDESK_UPDATE_PRIVATE_KEY is missing or empty" >&2
+            exit 1
+          fi
+          KEY_FILE="$RUNNER_TEMP/update-key.pem"
+          trap 'rm -f "$KEY_FILE"' EXIT
+          umask 077
+          printf '%s\n' "$NNDESK_UPDATE_PRIVATE_KEY" > "$KEY_FILE"
+          chmod 600 "$KEY_FILE"
+          python3 scripts/create-update-manifest.py \
+            --version "$RELEASE_VERSION" \
+            --release-tag "$RELEASE_TAG" \
+            --dist release-assets \
+            --private-key "$KEY_FILE" \
+            --public-key-base64 "$NNDESK_UPDATE_PUBLIC_KEY_BASE64" \
+            --require-installers \
+            --notes-file release-summary.txt \
+            --output release-assets/nndesk-update-manifest.json
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          rm -f SHA256SUMS.txt
+          LC_ALL=C sha256sum $(ls -1 | LC_ALL=C sort) > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          EXTRA_NOTES: ${{ inputs.release_notes }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber --repo "${{ github.repository }}"
+            EXISTING_BODY="$(gh release view "$TAG" --repo "${{ github.repository }}" --json body --jq '.body')"
+            if [[ -n "${EXTRA_NOTES// /}" || -z "${EXISTING_BODY//[[:space:]]/}" || "$EXISTING_BODY" =~ ^\*\*Full\ Changelog\*\*: ]]; then
+              gh release edit "$TAG" --repo "${{ github.repository }}" --notes-file release-notes.md
+            fi
+          else
+            RELEASE_ARGS=(
+              --repo "${{ github.repository }}"
+              --title "nnDesk ${TAG}"
+              --notes-file release-notes.md
+            )
+            if [[ "$TAG" == *-* ]]; then
+              RELEASE_ARGS+=(--prerelease)
+            fi
+            gh release create "$TAG" release-assets/* "${RELEASE_ARGS[@]}"
+          fi

@@ -1,0 +1,97 @@
+//! NNDesk 纯 GPUI + `gpui-kit` 界面层：提供主题令牌单一定义源、主控制台窗口与独立远程桌面会话窗口。
+//!
+//! 本层严禁依赖 `tokio`、`iroh`、`rusqlite`、`windows` 或直接调用文件系统/子进程/原始套接字；
+//! 所有业务操作均经由 `UiAppBridge` 与 `SessionCommandBridge` 解耦接入 `nndesk-application`。
+//!
+//! @author kongweiguang
+
+pub use gpui_kit;
+pub use gpui_pre;
+
+pub mod app_window;
+pub mod bridge;
+pub mod console;
+pub mod controlled_banner;
+pub mod file_transfer;
+pub mod fork;
+pub mod link_diagnostics_panel;
+pub mod session;
+pub mod terminal;
+pub mod theme;
+
+pub use app_window::{
+    AppWindowCandidate, AppWindowInputEvent, AppWindowPauseReason, AppWindowQualityPreset,
+    StandaloneAppLocalAction, StandaloneAppWindowBridge, StandaloneAppWindowSnapshot,
+    StandaloneAppWindowStatus, StandaloneAppWindowView,
+};
+pub use bridge::{
+    AccountSessionSnapshot, AssistAuthMode, AudioDeviceItem, ConsoleLinkDiagOutcome,
+    CursorShapeUpdate, DisplayModeDescriptor, DriverChoiceOption, DriverReadiness,
+    FULLSCREEN_ESC_DOUBLE_TAP_WINDOW, FsDirectoryListing, FullscreenExitShortcut,
+    FullscreenShortcutDecision, HardwareCodecMode, HardwareCodecStatusSnapshot,
+    HostPlatformCapabilities, HostServiceStatusSnapshot, InMemoryUiBridge,
+    IncomingControllerSession, InstalledAppDescriptor, LocalNetProbeSnapshot, LocalNodeStatus,
+    MacKeyMapping, MacModifierTarget, OfferedRemoteFilesSummary, PeripheralDriverSnapshot,
+    PortForwardRuleView, RemoteFsEntry, RemoteFsEntryKind, ServerProbeResult,
+    SessionAuditEntryView, SessionAuditReport, SessionCommandBridge, SessionLaunchRequest,
+    SubnetRouteView, SystemControlAck, SystemControlKind, TeamGroupView, TransferProgressItem,
+    UiAppBridge, UiExtraPreferences, UpdatePhase, UpdateStatusSnapshot, VirtualAudioDriverSummary,
+    VirtualDisplayDriverSummary, evaluate_fullscreen_shortcut,
+};
+pub use console::{
+    ConsoleNav, MainConsoleView,
+    quick_assist_local::permission_banner_summary,
+    settings_hw_codec::{
+        HardwareCodecRowPresentation, HardwareCodecTone, describe_hardware_codec_setting,
+        startup_driver_fault_notice_text,
+    },
+    settings_view::SettingsTab,
+    update_panel::UpdatePanelUiState,
+};
+pub use controlled_banner::{HostControlledBannerView, format_duration_hms};
+pub use file_transfer::FileTransferView;
+pub use session::{
+    RemoteSessionView,
+    capabilities::{
+        AckOutcome, BannerTone, ControlCapabilityDecision, SessionFeature, SystemControlAckTracker,
+        compute_crisp_window_resolution_target, evaluate_feature_capability,
+        resolve_local_display_spec,
+    },
+    fullscreen_hud::{FULLSCREEN_INITIAL_REVEAL_DURATION, FullscreenHudState},
+    input_bridge::{
+        InputBridge, KeyDispatchOutcome, LOCAL_CAPTURE_KEY_CONTEXT, LocalShortcutAction,
+        MAX_PINCH_STEPS_PER_EVENT, PINCH_MICRO_STEPS_PER_UNIT, REMOTE_APP_CAPTURED_KEY_CONTEXT,
+        REMOTE_APP_KEY_CONTEXT, REMOTE_CANVAS_CAPTURED_KEY_CONTEXT, REMOTE_CANVAS_KEY_CONTEXT,
+        REMOTE_TERMINAL_KEY_CONTEXT, bind_remote_passthrough_keys, current_local_os,
+        format_local_shortcut, format_shortcut_for_os, hid_to_wire_scancode, is_modifier_hid,
+        key_name_to_scancode, map_mouse_button, remote_passthrough_key_bindings,
+        resolve_key_name_to_hid, settings_shortcut_labels_for_os, to_modifier_flags,
+    },
+    video_canvas::{
+        CursorOverlayStore, ScaleMode, VideoFrameStore, ViewportGeometry,
+        WHEEL_MICRO_STEPS_PER_NOTCH, WHEEL_PIXELS_PER_NOTCH, advance_edge_pan_scroll,
+        compute_cursor_overlay_bounds, compute_edge_pan_scroll, compute_edge_pan_scroll_with_lock,
+        map_scroll_delta_to_wheel,
+    },
+};
+pub use terminal::{
+    InMemoryTerminalBridge, RemoteTerminalView, TerminalSelection, TerminalSessionBridge,
+    TerminalView, compute_terminal_grid_dimensions, encode_terminal_keystroke,
+    should_consume_terminal_escape,
+};
+pub use theme::{
+    ActiveThemePreferences, ThemePalette, ThemeTokens, UI_TRANSITION_DURATION, UiMetrics,
+    apply_theme_preference, contrast_ratio, contrasting_foreground, is_dark_appearance,
+    is_motion_allowed, motion_allowed, resolve_is_dark, resolve_palette,
+    ui_surface::{
+        MACOS_TRAFFIC_LIGHT_INSET_PX, TitlebarLayoutBudget, active_brand_icon_style,
+        brand_logo_png_bytes_for, brand_mark_for, console_titlebar_budget,
+        control_center_right_offset_px, session_topbar_budget, set_active_brand_icon_style,
+        titlebar_layout_budget,
+    },
+};
+
+/// 返回界面层对齐的默认窗口基础标题（`FullDesk`），供桌面端组合根校验依赖接线与窗口标题。
+pub fn application_title() -> &'static str {
+    nndesk_domain::FORK_PRODUCT_NAME
+}

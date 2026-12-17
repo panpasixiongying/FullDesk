@@ -1,0 +1,181 @@
+name: FullDesk Release & Architecture CI
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  verify-architecture-and-tests:
+    name: Architecture Gate & Core Test Suite
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            client -> client/target
+            server -> server/target
+
+      - name: Client DDD Architecture Gate (12 Crates)
+        working-directory: client
+        run: |
+          cargo run -p xtask -- architecture
+          cargo run -p xtask -- fork-audit
+
+      - name: Client Core, WeakNet Engine, Safe MCP, Transport, Media, Security & UI Tests
+        working-directory: client
+        run: |
+          cargo test -p nndesk-domain -p nndesk-uu-engine -p nndesk-mcp -p nndesk-application
+          cargo test -p nndesk-transport --test abr --test uu_engine_abr_ab --test uu_dataplane_and_relay --test nn_deep_link_checkup
+          cargo test -p nndesk-infrastructure --test file_guard_uu_hardening --test settings_revision --test mcp_ipc_and_remote_print --test tutorial_recorder_and_export
+          cargo test -p nndesk-media --test uu_capability_rules --test mp4_autozoom_recorder
+          cargo test -p nndesk-ui --test uu_engine_ui_and_hud --test settings_about_and_nav --test theme_contrast --test transport_control_center --test tutorial_studio_nav
+
+      - name: Server Clippy & Core Tests
+        working-directory: server
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test --test qos_probe_and_relays --test update_check
+
+      - name: Mobile FFI Clippy & Contract Tests
+        working-directory: mobile-ffi
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+
+  build-windows-msvc-release:
+    name: Windows x64 Official Release (FullDesk)
+    needs: verify-architecture-and-tests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            client -> client/target
+            server -> server/target
+
+      - name: Locate Windows SDK fxc.exe for Precompiled GPUI Shaders
+        shell: pwsh
+        run: |
+          $fxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter "fxc.exe" |
+            Where-Object { $_.FullName -match "\\x64\\fxc\.exe$" } |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $fxc) { throw "Windows SDK fxc.exe not found on runner" }
+          echo "GPUI_FXC_PATH=$($fxc.FullName)" >> $env:GITHUB_ENV
+          Write-Host "Using fxc.exe: $($fxc.FullName)"
+
+      - name: Build Client Release Binaries (FullDesk / FullDesk-host / FullDesk-mcp)
+        working-directory: client
+        run: cargo build --release --locked -p nndesk-desktop -p nndesk-host -p nndesk-mcp
+
+      - name: Build Server Release Binary (FullDesk-server)
+        working-directory: server
+        run: cargo build --release --locked
+
+      - name: Package Portable Windows Release Zips & SHA256SUMS
+        shell: pwsh
+        run: |
+          $full = "release-stage/FullDesk-windows-x64"
+          $cli  = "release-stage/FullDesk-windows-x64-client"
+          New-Item -ItemType Directory -Force -Path $full, $cli | Out-Null
+          Copy-Item "client/target/release/FullDesk.exe" "$full/"
+          Copy-Item "client/target/release/FullDesk-host.exe" "$full/"
+          Copy-Item "client/target/release/FullDesk-log-collector.exe" "$full/"
+          Copy-Item "client/target/release/FullDesk-mcp.exe" "$full/"
+          Copy-Item "server/target/release/FullDesk-server.exe" "$full/"
+          Copy-Item "README.md", "LICENSE", "THIRD_PARTY.md" "$full/"
+          Copy-Item -Recurse -Force "web" "$full/web"
+          Copy-Item -Recurse -Force "deploy" "$full/deploy"
+
+          Copy-Item "client/target/release/FullDesk.exe" "$cli/"
+          Copy-Item "client/target/release/FullDesk-host.exe" "$cli/"
+          Copy-Item "README.md", "LICENSE", "THIRD_PARTY.md" "$cli/"
+
+          Get-ChildItem "$full/*.exe" | Sort-Object Name | ForEach-Object {
+            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$h  $($_.Name)"
+          } | Out-File -Encoding ascii "$full/SHA256SUMS.txt"
+          Compress-Archive -Path "$full/*" -DestinationPath "release-stage/FullDesk-windows-x64.zip" -Force
+          Compress-Archive -Path "$cli/*" -DestinationPath "release-stage/FullDesk-windows-x64-client.zip" -Force
+          Get-ChildItem "$full/*.exe", "release-stage/*.zip" | Select-Object Name, @{N='SizeMB';E={[math]::Round($_.Length/1MB,2)}}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FullDesk-windows-x64
+          path: |
+            release-stage/FullDesk-windows-x64.zip
+            release-stage/FullDesk-windows-x64-client.zip
+            release-stage/FullDesk-windows-x64/SHA256SUMS.txt
+
+  build-linux-x64-release:
+    name: Linux x64 Release (FullDesk Server / Host / MCP)
+    needs: verify-architecture-and-tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            client -> client/target
+            server -> server/target
+
+      - name: Install Linux System Libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libasound2-dev libx11-dev libxcb1-dev libxtst-dev
+
+      - name: Build Client Headless & MCP + Server
+        run: |
+          (cd client && cargo build --release --locked -p nndesk-mcp -p nndesk-host)
+          (cd server && cargo build --release --locked)
+
+      - name: Package Linux Tarball
+        run: |
+          mkdir -p release-stage/FullDesk-linux-x64
+          cp client/target/release/FullDesk-mcp client/target/release/FullDesk-host client/target/release/FullDesk-log-collector server/target/release/FullDesk-server README.md LICENSE THIRD_PARTY.md release-stage/FullDesk-linux-x64/
+          cp -r web deploy release-stage/FullDesk-linux-x64/
+          (cd release-stage && tar -czf FullDesk-linux-x64.tar.gz FullDesk-linux-x64)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FullDesk-linux-x64
+          path: release-stage/FullDesk-linux-x64.tar.gz
+
+  build-macos-arm64-release:
+    name: macOS Apple Silicon Release (FullDesk)
+    needs: verify-architecture-and-tests
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            client -> client/target
+      - name: Build FullDesk macOS Desktop & Host
+        working-directory: client
+        run: cargo build --release --locked -p nndesk-desktop -p nndesk-host
+      - name: Package macOS Tarball
+        run: |
+          mkdir -p release-stage/FullDesk-macos-arm64
+          cp client/target/release/FullDesk client/target/release/FullDesk-host README.md LICENSE THIRD_PARTY.md release-stage/FullDesk-macos-arm64/
+          (cd release-stage && tar -czf FullDesk-macos-arm64.tar.gz FullDesk-macos-arm64)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FullDesk-macos-arm64
+          path: release-stage/FullDesk-macos-arm64.tar.gz

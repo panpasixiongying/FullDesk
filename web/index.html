@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content" />
+  <title>FullDesk · 满血远控</title>
+  <meta name="theme-color" content="#0b1220" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="FullDesk" />
+  <link rel="manifest" href="./site.webmanifest" />
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="workspace" id="workspace">
+    <!-- 40px 超薄顶栏：键盘弹起或沉浸模式自动隐藏，绝不挤占远控画面 -->
+    <header class="topbar" id="topbar">
+      <div class="brand-group">
+        <span class="dot" id="serverDot"></span>
+        <strong class="brand-name">FullDesk</strong>
+        <button class="p2p-pill" id="btnP2pBadge" title="点击查看链路与中继 / 重探 P2P">
+          <span class="p2p-dot" id="p2pDot"></span>
+          <span id="p2pLabel">待连接</span>
+        </button>
+      </div>
+      <div class="top-actions">
+        <button class="icon-btn" id="btnTopConnect" title="连接与中继节点">连接</button>
+        <button class="icon-btn" id="btnTopMic" title="双向麦克风开关">麦</button>
+        <button class="icon-btn" id="btnTopPortForward" title="端口映射管理">端口</button>
+        <button class="icon-btn primary" id="btnTopKeyboard" title="呼出键盘并自动聚焦放大输入框">键盘</button>
+      </div>
+    </header>
+
+    <!-- 100% 剩余视口远控画布：支持单指平移/轻触左键/双指右键/双指滚轮/键盘弹起自动聚焦放大 -->
+    <main class="stage-shell" id="stageShell">
+      <div class="stage" id="remoteStage" tabindex="0">
+        <div class="stage-viewport" id="stageViewport">
+          <img id="remoteScreenImg" class="hidden" alt="" />
+          <video id="remoteVideo" autoplay playsinline muted></video>
+          <canvas id="whiteboardCanvas"></canvas>
+          <div class="virtual-cursor hidden" id="virtualCursor"></div>
+        </div>
+
+        <div class="stage-overlay" id="stageHint">
+          <div class="hero-title">FullDesk 远程桌面</div>
+          <div class="sub">点击右上「连接」核销临时协助码 · 单指移动 · 轻触左键 · 双指右键 · 弹起键盘自动聚焦放大</div>
+          <button class="pill primary" id="btnQuickOpenConnect">输入协助码 / 查看节点</button>
+        </div>
+
+        <!-- 极简浮动状态提示（3 秒自动淡出，鼠标穿透，不阻挡操作） -->
+        <div class="toast-chip hidden" id="toastChip"></div>
+
+        <!-- 触控光波涟漪特效容器 -->
+        <div class="ripple-layer" id="rippleLayer"></div>
+
+        <!-- 游戏虚拟摇杆与可自定义按键覆盖层（对标跨端手游操控，支持空白起手自由增删与拖拽） -->
+        <div class="gamepad-layer hidden" id="gamepadLayer">
+          <div class="gamepad-toolbar">
+            <span class="gp-badge">🎮 游戏虚拟操控</span>
+            <button class="mini-btn" id="btnGpAddKey">+ 添加按键</button>
+            <button class="mini-btn" id="btnGpEditMode">编辑布局</button>
+            <button class="mini-btn" id="btnGpReset">重置</button>
+            <button class="mini-close" id="btnGpClose">✕</button>
+          </div>
+          <div class="gp-stick-zone" id="gpStickZone" title="WASD 8 向虚拟摇杆">
+            <div class="gp-stick-ring">
+              <span class="gp-dir gp-w">W</span>
+              <span class="gp-dir gp-a">A</span>
+              <span class="gp-dir gp-s">S</span>
+              <span class="gp-dir gp-d">D</span>
+              <div class="gp-stick-knob" id="gpStickKnob"></div>
+            </div>
+          </div>
+          <div class="gp-buttons-layer" id="gpButtonsLayer"></div>
+        </div>
+      </div>
+
+      <!-- 弹出软键盘时专属 34px 超薄单行横滑扩展键条（紧贴键盘上方，其余空间 100% 留给画面） -->
+      <div class="kb-accessory-bar hidden" id="kbAccessoryBar">
+        <div class="kb-scroll" id="kbScroll">
+          <button class="ak-btn" id="akWin" data-sticky="meta" title="单击发送原生 Win，长按或点亮后组合 Win+X">Win</button>
+          <button class="ak-btn" data-key="Esc">Esc</button>
+          <button class="ak-btn" data-key="Tab">Tab</button>
+          <button class="ak-btn" id="akCtrl" data-sticky="ctrl">Ctrl</button>
+          <button class="ak-btn" id="akAlt" data-sticky="alt">Alt</button>
+          <button class="ak-btn" data-key="Win+D">Win+D</button>
+          <button class="ak-btn" data-key="Win+E">Win+E</button>
+          <button class="ak-btn" data-key="Win+R">Win+R</button>
+          <button class="ak-btn" data-key="Ctrl+C">复制</button>
+          <button class="ak-btn" data-key="Ctrl+V">粘贴</button>
+          <button class="ak-btn" data-key="Alt+Tab">切窗</button>
+          <button class="ak-btn" data-key="ArrowLeft">←</button>
+          <button class="ak-btn" data-key="ArrowUp">↑</button>
+          <button class="ak-btn" data-key="ArrowDown">↓</button>
+          <button class="ak-btn" data-key="ArrowRight">→</button>
+          <button class="ak-btn danger" data-key="Ctrl+Alt+Del">C+A+Del</button>
+        </div>
+        <div class="kb-pinned-right">
+          <button class="ak-btn accent" id="btnZoomCycle" title="切换键盘聚焦放大倍率">2.0×</button>
+          <button class="ak-btn" id="btnHideKeyboard" title="收起系统键盘">收起</button>
+        </div>
+      </div>
+
+      <!-- 按需开启的虚拟触控板（默认隐藏，绝不常驻占屏） -->
+      <div class="touchpad-dock hidden" id="virtualTouchpad">
+        <div class="touchpad-surface" id="touchpadSurface">
+          <span>虚拟触控板 · 单指移光标 · 轻触左键 · 双指滚轮</span>
+          <span class="mono" id="cursorCoords">x: 0.50, y: 0.50</span>
+        </div>
+        <div class="touchpad-buttons">
+          <button class="pill" id="tpLeft">左键</button>
+          <button class="pill" id="tpMiddle">中键</button>
+          <button class="pill" id="tpRight">右键</button>
+          <button class="pill" id="tpClose">隐藏</button>
+        </div>
+      </div>
+    </main>
+
+    <!-- 隐藏 IME 兼容键盘输入代理（支持中英文/Emoji/退格/回车） -->
+    <textarea id="imeInput" class="ime-proxy" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-label="远端键盘输入"></textarea>
+
+    <!-- 边缘可拖拽半透明悬浮控制球（空闲自动低透明度隐匿，平时 0 遮挡画面） -->
+    <button class="fab-orb" id="fabOrb" title="点击展开快捷工具，拖动可贴靠屏幕边缘">✦</button>
+
+    <!-- 悬浮球展开的紧凑快捷面板（无全屏暗色遮罩，点选即收起） -->
+    <div class="fab-menu hidden" id="fabMenu">
+      <div class="fab-menu-head">
+        <span>快捷工具</span>
+        <button class="mini-close" id="btnCloseFabMenu">✕</button>
+      </div>
+      <div class="fab-grid">
+        <button class="fab-tile" id="menuKeyboard">⌨ 弹出键盘</button>
+        <button class="fab-tile" id="menuShortcutStrip">⊞ 快捷条</button>
+        <button class="fab-tile" id="menuWinTap">⊞ 原生 Win</button>
+        <button class="fab-tile" id="menuWinSticky">🔒 粘滞 Win</button>
+        <button class="fab-tile" id="menuMic">🎙 麦克风</button>
+        <button class="fab-tile" id="menuP2pRetry">⚡ 重探 P2P</button>
+        <button class="fab-tile" id="menuPortForward">🔌 端口映射</button>
+        <button class="fab-tile" id="menuTouchpad">🖱 触控板</button>
+        <button class="fab-tile" id="menuWhiteboard">✏ 白板批注</button>
+        <button class="fab-tile" id="menuZoom">🔍 缩放 1.0×</button>
+        <button class="fab-tile" id="menuImmersive">⛶ 沉浸全屏</button>
+        <button class="fab-tile" id="menuGamepad">🎮 游戏手柄</button>
+        <button class="fab-tile" id="menuOrientLock">📱 方向自动</button>
+        <button class="fab-tile" id="menuClipboard">📋 传剪贴板</button>
+        <button class="fab-tile" id="menuRippleFx">✨ 触控波纹</button>
+        <button class="fab-tile" id="menuConnect">📡 节点/协助</button>
+      </div>
+    </div>
+
+    <!-- 右侧贴边轻量抽屉：连接 / P2P 诊断 / 中继（无黑屏遮罩，不遮挡左侧远控画面） -->
+    <aside class="side-drawer hidden" id="connectDrawer">
+      <div class="drawer-head">
+        <strong>连接与 P2P 链路</strong>
+        <button class="mini-close" data-close-drawer="connectDrawer">✕</button>
+      </div>
+      <div class="drawer-body">
+        <section class="drawer-section">
+          <h3>一次性临时协助</h3>
+          <div id="assistBanner" class="assist-banner hidden"></div>
+          <div class="form-grid">
+            <input id="assistCodeInput" placeholder="输入 24 位临时协助码" />
+            <button class="pill primary" id="btnRedeemAssist">直连</button>
+          </div>
+          <p class="hint">免安装打开，单次核销自动失效；接入后自动切换沉浸画布。</p>
+        </section>
+
+        <section class="drawer-section">
+          <div class="section-row">
+            <h3>P2P 穿透与中继节点</h3>
+            <div class="inline-actions">
+              <button class="mini-btn" id="btnRetryIce">重探 P2P</button>
+              <button class="mini-btn" id="btnRefreshRelays">刷新</button>
+            </div>
+          </div>
+          <div class="meta-box mono" id="p2pDetail">路径：待建链（内置多组国内外 STUN 优先直连）</div>
+          <div class="meta-row" id="healthSummary">正在检测服务端健康状态...</div>
+          <div class="relay-list" id="relayList"></div>
+        </section>
+
+        <section class="drawer-section">
+          <h3>键盘防遮挡偏好</h3>
+          <label class="toggle-line">
+            <input type="checkbox" id="chkAutoFocusZoom" checked />
+            <span>弹出键盘时自动 2.0× 聚焦放大光标处（推荐）</span>
+          </label>
+          <p class="hint">单指在键盘上方画面区域拖动即可自由平移视角，绝不误收键盘。</p>
+        </section>
+
+        <div class="log-strip mono" id="eventLog">就绪：等待交互...</div>
+      </div>
+    </aside>
+
+    <!-- 右侧贴边轻量抽屉：端口映射管理（无黑屏遮罩，不遮挡左侧画面） -->
+    <aside class="side-drawer hidden" id="portForwardDrawer">
+      <div class="drawer-head">
+        <strong>端口映射</strong>
+        <button class="mini-close" data-close-drawer="portForwardDrawer">✕</button>
+      </div>
+      <div class="drawer-body">
+        <div class="tpl-chips" id="pfTemplates">
+          <button class="tpl-chip" data-name="SSH" data-local="2222" data-remote="22">SSH :22</button>
+          <button class="tpl-chip" data-name="RDP" data-local="13389" data-remote="3389">RDP :3389</button>
+          <button class="tpl-chip" data-name="HTTP" data-local="18080" data-remote="80">HTTP :80</button>
+          <button class="tpl-chip" data-name="Dev" data-local="13000" data-remote="3000">Dev :3000</button>
+        </div>
+
+        <div class="pf-form">
+          <input id="pfName" placeholder="规则名称（如 SSH）" />
+          <div class="pf-ports">
+            <input id="pfLocalPort" type="number" min="1" max="65535" placeholder="本地端口" />
+            <span class="arrow">→</span>
+            <input id="pfRemoteHost" value="127.0.0.1" placeholder="远端主机" />
+            <input id="pfRemotePort" type="number" min="1" max="65535" placeholder="远端端口" />
+          </div>
+          <button class="pill primary full-w" id="btnAddPortForward">添加并下发隧道</button>
+        </div>
+
+        <div class="pf-list" id="pfList"></div>
+      </div>
+    </aside>
+  </div>
+
+  <script src="./app.js"></script>
+</body>
+</html>

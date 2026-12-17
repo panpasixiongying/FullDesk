@@ -1,0 +1,478 @@
+//! 远程桌面会话窗口 `Render` 与底层光标/钩子状态同步实现。
+//!
+//! 拆离自 `session/mod.rs` 以保持单文件 `<500` 行高内聚。
+//!
+//! @author kongweiguang
+
+use gpui_kit::{Context, IntoElement, Render, Window, deferred, div, prelude::*, px};
+use nndesk_domain::{CursorMode, SessionPhase};
+
+use crate::{
+    session::{
+        DEFERRED_PRIORITY_MODAL, DEFERRED_PRIORITY_TOAST, RemoteSessionView,
+        capabilities::{BannerTone, should_refresh_local_display_spec},
+        control_center, fullscreen_hud,
+        lifecycle::resolve_window_local_display_spec,
+        overlays::{
+            self, render_offered_files_bar, render_phase_overlay, render_power_confirm_overlay,
+            render_uac_warning_bar,
+        },
+        port_forward_modal,
+        macro_deck,
+        shortcut_cheatsheet,
+        stage_fx,
+        telemetry_hud::{self, should_render_telemetry_hud},
+        topbar,
+        video_canvas::{self, ViewportGeometry},
+        whiteboard,
+    },
+    theme::ThemeTokens,
+};
+
+/// 判定无本地遮挡菜单时按 `Esc` 键是否应立即触发取消连接或关闭失败会话：
+/// - 建链握手中四阶段返回 `Some("用户按 Esc 取消连接")`；
+/// - `SessionPhase::Failed` 或携带异常原因的 `SessionPhase::Closed` 返回 `Some("用户按 Esc 关闭失败会话")`；
+/// - 正常推流、自动重连或无错空闲态返回 `None`，绝不误断正常远控会话。
+pub const fn resolve_escape_disconnect_reason(
+    phase: SessionPhase,
+    has_last_error: bool,
+) -> Option<&'static str> {
+    match phase {
+        SessionPhase::ResolvingPeer
+        | SessionPhase::ConnectingTransport
+        | SessionPhase::Authenticating
+        | SessionPhase::NegotiatingStream => Some("用户按 Esc 取消连接"),
+        SessionPhase::Failed => Some("用户按 Esc 关闭失败会话"),
+        SessionPhase::Closed if has_last_error => Some("用户按 Esc 关闭失败会话"),
+        _ => None,
+    }
+}
+
+impl RemoteSessionView {
+    /// 判断画布当前是否处于可激活系统键盘钩子与游戏相对锁鼠的活跃聚焦控制态（要求 OS 窗口处于激活前台）。
+    pub(crate) fn is_canvas_input_active(&self, window: &Window) -> bool {
+        self.can_control_remote()
+            && !self.has_blocking_overlay()
+            && window.is_window_active()
+            && self.focus_handle.is_focused(window)
+    }
+
+    /// 将当前画布活跃状态同步到底层 OS 键盘钩子与游戏相对锁鼠桥接，仅在状态变化时下发避免抖动。
+    pub(crate) fn sync_os_input_hooks(&mut self, window: &Window) {
+        let canvas_active = self.is_canvas_input_active(window);
+        let hook_state = (canvas_active, self.capture_system_combos);
+        if self.last_hook_state != Some(hook_state) {
+            self.last_hook_state = Some(hook_state);
+            self.bridge
+                .set_keyboard_hook_state(canvas_active, self.capture_system_combos);
+        }
+        let pointer_lock =
+            canvas_active && self.snapshot.profile.cursor_mode == CursorMode::GameRelativeLocked;
+        if self.last_pointer_lock_state != Some(pointer_lock) {
+            self.last_pointer_lock_state = Some(pointer_lock);
+            self.bridge.set_pointer_lock_active(pointer_lock);
+        }
+    }
+
+    /// 强制解除底层 OS 系统键盘钩子与指针锁定（失焦、断线或视图销毁时调用，彻底防止钩子泄漏）。
+    pub(crate) fn reset_os_input_hooks(&mut self) {
+        let off_hook = (false, self.capture_system_combos);
+        if self.last_hook_state != Some(off_hook) {
+            self.last_hook_state = Some(off_hook);
+            self.bridge
+                .set_keyboard_hook_state(false, self.capture_system_combos);
+        }
+        if self.last_pointer_lock_state != Some(false) {
+            self.last_pointer_lock_state = Some(false);
+            self.bridge.set_pointer_lock_active(false);
+        }
+    }
+
+    /// 同步本地系统光标显隐与原生硬件光标接管态：
+    /// - Windows 原生硬件光标路径仅在 `(active, remote_hidden)` 边沿通知 `HWND` 槽位，零冗余调用；
+    /// - 非原生软件光标路径在启用自定义纹理叠加时隐藏冗余系统光标，移出画布或弹窗时立即恢复。
+    pub(crate) fn sync_local_cursor_visibility(&mut self) {
+        if self.bridge.supports_native_os_cursor() {
+            let active = self.should_activate_native_cursor();
+            let remote_hidden = self.remote_cursor_has_shape && !self.remote_cursor_visible;
+            let next = (active, remote_hidden);
+            if next != self.native_cursor_state {
+                self.native_cursor_state = next;
+                self.bridge.set_native_cursor_active(active, remote_hidden);
+            }
+            return;
+        }
+        let should_hide = self.should_render_custom_cursor();
+        if should_hide != self.local_cursor_hidden {
+            self.local_cursor_hidden = should_hide;
+            self.bridge.set_local_cursor_hidden(should_hide);
+        }
+    }
+
+    /// 执行失焦/切换/断线防卡键守卫：清空本地追踪键并在可控制态仅发送一次 `ReleaseAllModifiers`。
+    pub(crate) fn release_input_guard(&mut self, cx: &mut Context<Self>) {
+        let can_send = self.can_control_remote();
+        let events = self.input_bridge.on_focus_lost(self.snapshot.access_mode);
+        if can_send {
+            for event in events {
+                let _ = self.bridge.send_reliable_input(event);
+            }
+        }
+        cx.notify();
+    }
+
+    /// 启动携带代次守卫的 `2500ms` 全屏顶部悬浮栏自动淡出定时器。
+    pub(crate) fn schedule_fullscreen_auto_hide(&self, generation: u64, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(fullscreen_hud::FULLSCREEN_INITIAL_REVEAL_DURATION)
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.fullscreen_hud.on_initial_reveal_timeout(generation) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 原生切换与本地切换共用入口；外部退出时收起菜单并归还捕获，外部进入时保活已打开的控制中心。
+    fn sync_window_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let window_fullscreen = window.is_fullscreen();
+        if let Some(generation) = self
+            .fullscreen_hud
+            .sync_with_window_fullscreen(window_fullscreen)
+        {
+            let closed_popover = self.close_topbar_popovers();
+            if window_fullscreen {
+                self.fullscreen_hud.set_menu_open(self.control_center.open);
+                self.schedule_fullscreen_auto_hide(generation, cx);
+            } else if self.control_center.open {
+                self.close_control_center_with_focus(window, cx);
+            }
+            if closed_popover && !self.has_blocking_overlay() {
+                self.restore_canvas_capture_state(window, cx);
+            }
+        }
+    }
+}
+
+impl Render for RemoteSessionView {
+    /// 按窗口报告的全屏、悬停与 DPI 同步布局；原生鼠标离窗即使未产生最后一次移动也须清除悬停。
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.frame_store.flush_retired(window);
+        self.cursor_overlay.flush_retired(window);
+        let current_scale_factor = window.scale_factor();
+        if should_refresh_local_display_spec(self.window_scale_factor, current_scale_factor) {
+            self.window_scale_factor = current_scale_factor;
+            self.local_display_spec =
+                resolve_window_local_display_spec(self.bridge.as_ref(), window, cx);
+            if let Some(bounds) = self.canvas_bounds {
+                let res = self.effective_resolution();
+                let clamp = |scroll: (f32, f32)| {
+                    ViewportGeometry::clamp_native_scroll_with_scale(
+                        f32::from(bounds.size.width),
+                        f32::from(bounds.size.height),
+                        res.0,
+                        res.1,
+                        current_scale_factor,
+                        scroll,
+                    )
+                };
+                self.native_scroll = clamp(self.native_scroll);
+                self.native_scroll_target = clamp(self.native_scroll_target);
+            }
+        }
+        self.drain_and_apply_system_control_acks(cx);
+        self.sync_window_fullscreen(window, cx);
+        if !window.is_window_hovered() || !window.is_window_active() || self.has_modal_dialog() {
+            self.fullscreen_hud.set_hovered(false);
+            if !window.is_window_hovered() || !window.is_window_active() {
+                self.local_pointer_canvas = None;
+            }
+        }
+        if window.is_window_active() && window.focused(cx).is_none() {
+            window.focus(&self.focus_handle, cx);
+        }
+        self.sync_local_cursor_visibility();
+        self.sync_os_input_hooks(window);
+
+        let theme = ThemeTokens::current(window, cx);
+        let fullscreen = self.fullscreen_hud.is_active();
+        let elapsed_text = self.formatted_elapsed();
+        let viewport = window.viewport_size();
+        let phase_overlay = render_phase_overlay(self, theme, cx);
+        let show_hud = phase_overlay.is_none()
+            && should_render_telemetry_hud(
+                self.hud_visible,
+                self.has_blocking_overlay(),
+                f32::from(viewport.width),
+                f32::from(viewport.height),
+            );
+        let reconnecting_attempt = match self.snapshot.phase {
+            SessionPhase::Reconnecting { attempt } => Some(attempt),
+            _ => None,
+        };
+        let show_uac_warning = self.should_show_uac_warning_bar();
+        let offered_files = if phase_overlay.is_none() {
+            self.visible_offered_files_summary()
+        } else {
+            None
+        };
+        let has_top_status_bars =
+            show_uac_warning || reconnecting_attempt.is_some() || offered_files.is_some();
+
+        div()
+            .id("nndesk-session-window")
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(theme.hero_canvas_bg)
+            .text_color(theme.foreground)
+            .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
+                if !*hovered {
+                    view.handle_canvas_hover(false, cx);
+                }
+            }))
+            .on_key_down(
+                cx.listener(|view, event: &gpui_kit::KeyDownEvent, window, cx| {
+                    let key = event.keystroke.key.to_ascii_lowercase();
+                    if matches!(key.as_str(), "escape" | "esc")
+                        && view.dismiss_top_overlay_on_escape(window, cx)
+                    {
+                        cx.stop_propagation();
+                        window.prevent_default();
+                        return;
+                    }
+                    if view.is_waiting_first_frame_overlay_visible() {
+                        let stage = view.waiting_frame_overlay_model().stage;
+                        match overlays::resolve_waiting_overlay_key_action(
+                            stage,
+                            &event.keystroke,
+                            event.is_held,
+                        ) {
+                            overlays::WaitingOverlayKeyAction::Disconnect => {
+                                view.disconnect_session(
+                                    overlays::WAITING_FIRST_FRAME_DISCONNECT_REASON,
+                                    cx,
+                                );
+                                cx.stop_propagation();
+                                window.prevent_default();
+                            }
+                            overlays::WaitingOverlayKeyAction::RequestFrame => {
+                                view.request_waiting_frame_refresh(cx);
+                                cx.stop_propagation();
+                                window.prevent_default();
+                            }
+                            overlays::WaitingOverlayKeyAction::AllowFocusTraversal
+                            | overlays::WaitingOverlayKeyAction::BlockRemote => {}
+                        }
+                        return;
+                    }
+                    if matches!(key.as_str(), "escape" | "esc") {
+                        if let Some(reason) = resolve_escape_disconnect_reason(
+                            view.snapshot.phase,
+                            view.snapshot.last_error.is_some(),
+                        ) {
+                            view.disconnect_session(reason, cx);
+                            cx.stop_propagation();
+                            window.prevent_default();
+                        }
+                    } else if matches!(key.as_str(), "enter" | "return")
+                        && !view.has_blocking_overlay()
+                        && (view.snapshot.phase == SessionPhase::Failed
+                            || (view.snapshot.phase == SessionPhase::Closed
+                                && view.snapshot.last_error.is_some()))
+                    {
+                        view.trigger_reconnect_from_overlay(cx);
+                        cx.stop_propagation();
+                        window.prevent_default();
+                    }
+                }),
+            )
+            .when(!fullscreen, |win| {
+                win.child(topbar::render(self, theme, window, cx))
+            })
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(video_canvas::render(self, current_scale_factor, theme, cx))
+                    .when_some(
+                        stage_fx::render_stage_fx_overlay(self, theme, cx),
+                        |vp, fx| vp.child(fx),
+                    )
+                    .when_some(
+                        shortcut_cheatsheet::render_demo_timer_pill(self, theme, cx),
+                        |vp, pill| vp.child(pill),
+                    )
+                    .when_some(
+                        macro_deck::render_macro_recording_pill(self, cx),
+                        |vp, pill| vp.child(pill),
+                    )
+                    .when_some(
+                        whiteboard::render_whiteboard_overlay(self, theme, cx),
+                        |vp, wb| vp.child(wb),
+                    )
+                    .when(show_hud, |vp| {
+                        vp.child(telemetry_hud::render_with_history(
+                            elapsed_text,
+                            self.effective_resolution(),
+                            &self.snapshot.telemetry,
+                            Some(&self.telemetry_history),
+                            theme,
+                        ))
+                    })
+                    .when(has_top_status_bars, |vp| {
+                        let max_bar_width =
+                            px(720.0).min((viewport.width - px(24.0)).max(px(220.0)));
+                        vp.child(
+                            div()
+                                .absolute()
+                                .top(if fullscreen { px(48.0) } else { px(10.0) })
+                                .left_0()
+                                .right_0()
+                                .px(px(12.0))
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(px(6.0))
+                                .when(show_uac_warning, |stack| {
+                                    stack.child(render_uac_warning_bar(
+                                        self,
+                                        max_bar_width,
+                                        theme,
+                                        cx,
+                                    ))
+                                })
+                                .when_some(reconnecting_attempt, |stack, attempt| {
+                                    stack.child(overlays::render_reconnecting_bar(
+                                        attempt, theme, cx,
+                                    ))
+                                })
+                                .when_some(offered_files, |stack, summary| {
+                                    stack.child(render_offered_files_bar(
+                                        self,
+                                        summary,
+                                        max_bar_width,
+                                        theme,
+                                        cx,
+                                    ))
+                                }),
+                        )
+                    })
+                    .when_some(phase_overlay, |vp, overlay| vp.child(overlay)),
+            )
+            // 顶栏 4 类互斥弹层（安全/网络/切屏/页签右键）共享透明外点收起层，点顶栏空白或横幅即收起并恢复画布键鼠捕获。
+            .when(
+                self.active_topbar_popover.is_some() && !self.control_center.open,
+                |win| {
+                    win.child(
+                        div()
+                            .id("topbar-popover-backdrop")
+                            .absolute()
+                            .inset_0()
+                            .on_mouse_down(
+                                gpui_kit::MouseButton::Left,
+                                cx.listener(|view, _ev, window, cx| {
+                                    view.active_topbar_popover = None;
+                                    view.restore_canvas_capture_state(window, cx);
+                                }),
+                            )
+                            .on_mouse_down(
+                                gpui_kit::MouseButton::Right,
+                                cx.listener(|view, _ev, window, cx| {
+                                    view.active_topbar_popover = None;
+                                    view.restore_canvas_capture_state(window, cx);
+                                }),
+                            ),
+                    )
+                },
+            )
+            // 控制中心遮罩层置于全屏顶部悬浮栏下方，确保点击全屏栏「固定 / 退出全屏」一步生效不被遮挡；
+            // 控制中心面板本身经 `deferred(DEFERRED_PRIORITY_CC_MAIN)` 绘制于 y=44px 之下，互不重叠。
+            .when(self.control_center.open, |win| {
+                win.child(control_center::render(self, theme, window, cx))
+            })
+            .when(fullscreen, |win| {
+                win.child(fullscreen_hud::render(self, theme, cx))
+            })
+            .when(self.macro_deck.open, |win| {
+                win.child(
+                    deferred(macro_deck::render_macro_deck_modal(self, theme, cx))
+                        .with_priority(DEFERRED_PRIORITY_MODAL),
+                )
+            })
+            .when(self.shortcut_cheatsheet_open, |win| {
+                win.child(
+                    deferred(shortcut_cheatsheet::render_shortcut_cheatsheet(
+                        self, theme, cx,
+                    ))
+                    .with_priority(DEFERRED_PRIORITY_MODAL),
+                )
+            })
+            .when(self.command_palette.open, |win| {
+                win.child(
+                    deferred(crate::session::command_palette::render_command_palette(
+                        self, theme, cx,
+                    ))
+                    .with_priority(DEFERRED_PRIORITY_MODAL),
+                )
+            })
+            .when(self.port_forward_modal_open, |win| {
+                win.child(
+                    deferred(port_forward_modal::render(self, theme, window, cx))
+                        .with_priority(DEFERRED_PRIORITY_MODAL),
+                )
+            })
+            .when_some(self.pending_power_confirm, |win, action| {
+                win.child(
+                    deferred(render_power_confirm_overlay(self, action, theme, cx))
+                        .with_priority(DEFERRED_PRIORITY_MODAL),
+                )
+            })
+            .when_some(self.banner_note.clone(), |win, (_, tone, text)| {
+                let (icon, bg, fg, border) = match tone {
+                    BannerTone::Success => (
+                        gpui_kit::assets::IconName::CircleCheck,
+                        theme.success_pill_bg,
+                        theme.primary_foreground,
+                        theme.success_pill_border,
+                    ),
+                    BannerTone::Error => (
+                        gpui_kit::assets::IconName::CircleAlert,
+                        theme.danger,
+                        theme.foreground_on(theme.danger),
+                        theme.danger,
+                    ),
+                    BannerTone::Info => (
+                        gpui_kit::assets::IconName::Info,
+                        theme.popup_surface,
+                        theme.foreground,
+                        theme.border_strong,
+                    ),
+                };
+                win.child(
+                    deferred(
+                        div()
+                            .absolute()
+                            .bottom(px(16.0))
+                            .left_0()
+                            .right_0()
+                            .flex()
+                            .justify_center()
+                            .child(crate::theme::ui_surface::toast_pill(
+                                theme, icon, bg, fg, border, text,
+                            )),
+                    )
+                    .with_priority(DEFERRED_PRIORITY_TOAST),
+                )
+            })
+    }
+}

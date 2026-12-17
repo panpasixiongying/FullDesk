@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-label="FullDesk">
+  <title>FullDesk</title>
+  <defs>
+    <linearGradient id="ultramarine" x1="19" y1="0" x2="102" y2="128" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#287DFF"/>
+      <stop offset=".55" stop-color="#144EF4"/>
+      <stop offset="1" stop-color="#222FCB"/>
+    </linearGradient>
+    <linearGradient id="sun" x1="79" y1="56" x2="103" y2="110" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FFF49B"/>
+      <stop offset=".51" stop-color="#FFD453"/>
+      <stop offset="1" stop-color="#FFAF32"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#ultramarine)" d="M46 1H82C113 1 127 15 127 46V82C127 113 113 127 82 127H46C15 127 1 113 1 82V46C1 15 15 1 46 1Z"/>
+  <path fill="#fff" d="M24 104V40Q24 24 40 24H105L97 39Q94 45 87 45H48V56H71L63 71Q60 77 53 77H48V87Q48 95 41 99L27 106Q24 108 24 104Z"/>
+  <path fill="url(#sun)" d="M78 59Q78 55 81 57L112 77Q116 80 111 81L98 83L106 97Q108 100 105 102L95 108Q92 110 90 107L82 93L75 103Q72 107 73 101Z"/>
+</svg>

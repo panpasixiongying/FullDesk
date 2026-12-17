@@ -1,0 +1,201 @@
+# @author kongweiguang
+name: NNDesk Server Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v0.1.0)"
+        required: true
+        type: string
+      release_notes:
+        description: "Optional extra Markdown release notes"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  build:
+    name: Build (${{ matrix.platform }} / ${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            platform: linux-x86_64
+            archive: tar.gz
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            platform: macos-aarch64
+            archive: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            platform: windows-x86_64
+            archive: zip
+
+    steps:
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${{ github.ref_name }}"
+          fi
+          if [[ -z "$TAG" ]]; then
+            echo "Release tag is empty" >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        shell: bash
+        run: |
+          rustup toolchain install --no-self-update
+          rustup target add "${{ matrix.target }}"
+          rustc -Vv
+          cargo -V
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build release binary
+        shell: bash
+        run: |
+          cargo build --locked --release --target "${{ matrix.target }}"
+
+      - name: Package Windows release archive
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $bundleName = "nndesk-server-$tag-${{ matrix.platform }}"
+          $stage = Join-Path "staging" $bundleName
+          New-Item -ItemType Directory -Force -Path $stage, (Join-Path $stage "docs"), "dist" | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/nndesk-server.exe" (Join-Path $stage "nndesk-server.exe")
+          Copy-Item "LICENSE" (Join-Path $stage "LICENSE.txt")
+          Copy-Item "README.md" (Join-Path $stage "README.md")
+          Copy-Item "docs/api.md" (Join-Path $stage "docs/api.md")
+          $zipPath = Join-Path "dist" "$bundleName.zip"
+          Compress-Archive -Path $stage -DestinationPath $zipPath -Force
+
+      - name: Package Unix release archive
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          BUNDLE_NAME="nndesk-server-${TAG}-${{ matrix.platform }}"
+          STAGE="staging/${BUNDLE_NAME}"
+          mkdir -p "$STAGE/docs" dist
+          cp "target/${{ matrix.target }}/release/nndesk-server" "$STAGE/nndesk-server"
+          chmod +x "$STAGE/nndesk-server"
+          cp LICENSE "$STAGE/LICENSE"
+          cp README.md "$STAGE/README.md"
+          cp docs/api.md "$STAGE/docs/api.md"
+          tar -czf "dist/${BUNDLE_NAME}.tar.gz" -C staging "${BUNDLE_NAME}"
+
+      - name: Upload release archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${{ github.ref_name }}"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+          # 发布说明需要按上一个发布 tag 计算提交区间，必须拉取完整历史与 tags。
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Verify and generate release notes
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          EXTRA_NOTES: ${{ inputs.release_notes }}
+        run: |
+          set -euo pipefail
+          python3 scripts/test-generate-release-notes.py
+          python3 scripts/generate-release-notes.py \
+            --tag "$TAG" \
+            --extra-notes "$EXTRA_NOTES" \
+            --out release-notes.md
+          cat release-notes.md
+
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          rm -f SHA256SUMS.txt
+          LC_ALL=C sha256sum $(ls -1 | LC_ALL=C sort) > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          EXTRA_NOTES: ${{ inputs.release_notes }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber --repo "${{ github.repository }}"
+            EXISTING_BODY="$(gh release view "$TAG" --repo "${{ github.repository }}" --json body --jq '.body')"
+            if [[ -n "${EXTRA_NOTES// /}" || -z "${EXISTING_BODY//[[:space:]]/}" || "$EXISTING_BODY" =~ ^\*\*Full\ Changelog\*\*: ]]; then
+              gh release edit "$TAG" --repo "${{ github.repository }}" --notes-file release-notes.md
+            fi
+          else
+            RELEASE_ARGS=(
+              --repo "${{ github.repository }}"
+              --title "nnDesk Server ${TAG}"
+              --notes-file release-notes.md
+            )
+            if [[ "$TAG" == *-* ]]; then
+              RELEASE_ARGS+=(--prerelease)
+            fi
+            gh release create "$TAG" release-assets/* "${RELEASE_ARGS[@]}"
+          fi

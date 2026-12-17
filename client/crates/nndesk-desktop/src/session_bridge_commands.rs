@@ -1,0 +1,820 @@
+//! `DesktopSessionBridge` 的 `SessionCommandBridge` Trait 全方法实现子模块：
+//! 隔离输入投递、多槽位虚拟屏挂载/拔除、单连接副屏拆窗/合并、本地音频设备选择与精确会话句柄窗口操作。
+//!
+//! @author kongweiguang
+
+use std::{
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
+
+use nndesk_application::{
+    AppError, ControlMessage, DisplayModeDescriptor, IdrReason, ModifierMappingPolicy,
+    ReliableInputEvent, RemotePowerAction, ShutdownDeadline, ports::media::VirtualDisplaySpec,
+};
+use nndesk_domain::{
+    LinkDiagReport, PeerNetEnvSnapshot, PrivacyScreenMode, SharpnessMode, StreamProfile,
+};
+use nndesk_ui::{
+    AudioDeviceItem, MacKeyMapping, OfferedRemoteFilesSummary, PortForwardRuleView,
+    SessionCommandBridge, SubnetRouteView, SystemControlAck,
+};
+use tokio::sync::mpsc;
+use tracing::warn;
+use uuid::Uuid;
+
+use super::{DesktopSessionBridge, ReliableInputQueueItem, os_state::HIDDEN_CURSOR_OWNERS};
+use crate::{runtime::WindowCommand, win_key_hook::KeyboardCaptureMode};
+
+/// 将手动重连失败转换为面向用户的可读中文原因，避免把内部状态前缀或中继预检提示包成嵌套技术错误。
+fn format_manual_reconnect_failure(err: &AppError) -> String {
+    match err {
+        AppError::InvalidState(message) if message.contains("中继") => message.clone(),
+        AppError::Transport(message)
+            if matches!(
+                message.as_str(),
+                "用户取消连接" | "用户取消重连" | "会话已关闭"
+            ) =>
+        {
+            message.clone()
+        }
+        other => format!("重新连接失败：{other}"),
+    }
+}
+
+impl SessionCommandBridge for DesktopSessionBridge {
+    /// 将重试交给实际活跃会话，桥层不缓存轮次。
+    fn trigger_p2p_upgrade(&self) -> bool {
+        self.session.trigger_p2p_upgrade()
+    }
+
+    fn sharpness_mode(&self) -> SharpnessMode {
+        self.session.sharpness_mode()
+    }
+
+    fn set_sharpness_mode(&self, mode: SharpnessMode) {
+        self.session.set_sharpness_mode(mode);
+        let snap = self.session.snapshot();
+        nndesk_infrastructure::record_action_trace(nndesk_infrastructure::ActionTraceInput {
+            session_id: Some(self.session.session_id().to_string()),
+            category: "sharpness",
+            action: "set_sharpness_mode",
+            requested: format!("{mode:?}"),
+            applied: if mode == SharpnessMode::Off {
+                "Off".to_owned()
+            } else if cfg!(windows) {
+                format!("{mode:?} (GPU D3D11 CAS优先)")
+            } else {
+                format!("{mode:?} (CPU CAS)")
+            },
+            status: nndesk_infrastructure::ActionTraceStatus::Applied,
+            reason: None,
+            link_context: Some(format!(
+                "{:?}/{:?}/fps={:.1}/dec={:.1}ms",
+                snap.telemetry.path_kind,
+                snap.telemetry.codec,
+                snap.telemetry.fps,
+                snap.telemetry.decode_ms
+            )),
+        });
+    }
+    /// 投递 Plane 0 可靠键鼠事件：仅在携带权威点击坐标的 `MouseButton { pos: Some(..), .. }` 前清空陈旧待发绝对移动，
+    /// 避免覆盖滚轮或锁鼠无坐标点击前尚未发出的有效移动。
+    fn send_reliable_input(&self, event: ReliableInputEvent) -> Result<(), String> {
+        self.session.record_user_interaction();
+        if matches!(event, ReliableInputEvent::MouseButton { pos: Some(_), .. }) {
+            self.mouse_coalescer.clear_pending_absolute();
+        }
+        // GPUI 直发路径的抢同步标记与本次事件合并成单个 FIFO 项，与钩子路径完全同构。
+        let pre_paste = self.pending_pre_paste.swap(false, Ordering::AcqRel);
+        self.enqueue_reliable_input(event, pre_paste)
+    }
+
+    /// 覆写当前会话（或独立副屏窗口目标屏）的最新归一化鼠标绝对坐标，实现零排队滞后与 100% 停点保留。
+    fn send_mouse_move(&self, display_id: u16, x_norm: u16, y_norm: u16) -> Result<(), String> {
+        self.session.record_user_interaction();
+        let target_display = self.secondary_display_id.unwrap_or(display_id);
+        self.mouse_coalescer
+            .push_absolute(target_display, x_norm, y_norm);
+        Ok(())
+    }
+
+    /// 在非原生硬件原始位移接管路径下将相对位移饱和累加进合并器。
+    fn send_mouse_relative(&self, dx: i16, dy: i16) -> Result<(), String> {
+        self.session.record_user_interaction();
+        if self
+            .pointer_lock
+            .should_drop_window_relative_deltas(std::time::Duration::from_millis(300))
+        {
+            return Ok(());
+        }
+        self.mouse_coalescer.push_relative(dx, dy);
+        Ok(())
+    }
+
+    fn release_all_modifiers(&self) -> Result<(), String> {
+        let epoch = self.input_sequence.snapshot_epoch();
+        match self
+            .reliable_input_tx
+            .try_send(ReliableInputQueueItem::ReleaseAllModifiers { epoch })
+        {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.pending_release_all.store(true, Ordering::Release);
+                let _ = self.input_sequence.mark_overflow();
+                Ok(())
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => Err("可靠输入发送通道已关闭".to_owned()),
+        }
+    }
+
+    fn switch_display(&self, display_id: u16) -> Result<(), String> {
+        // 在发送 `SwitchDisplay` 前先登记目标屏期望映射，防止新屏首批包丢失或流重置被误归因到旧主屏。
+        if let Some(iroh) = self.session.current_iroh_transport() {
+            iroh.register_expected_video_display(display_id);
+        }
+        let orch = Arc::clone(&self.session.orchestrator);
+        let session = Arc::clone(&self.session);
+        self.session.runtime.spawn(async move {
+            if let Err(err) = orch.switch_display(display_id).await {
+                session.release_unused_expected_video_display(display_id);
+                warn!(display_id, "切换远端显示器失败：{err}");
+            }
+        });
+        Ok(())
+    }
+
+    fn request_virtual_display(&self, spec: VirtualDisplaySpec) -> Result<(), String> {
+        self.request_virtual_display_impl(spec)
+    }
+
+    fn attach_virtual_display(
+        &self,
+        slot: u8,
+        width: u32,
+        height: u32,
+        refresh_hz: u32,
+    ) -> Result<(), String> {
+        self.attach_virtual_display_impl(slot, width, height, refresh_hz)
+    }
+
+    fn detach_virtual_display(&self, display_id: u16) -> Result<(), String> {
+        self.detach_virtual_display_impl(display_id)
+    }
+
+    fn restore_physical_displays(&self) -> Result<(), String> {
+        self.spawn_control(ControlMessage::RestoreDisplays, "restore_physical_displays")
+    }
+
+    fn detach_display_window(&self, display_id: u16) -> Result<(), String> {
+        self.detach_display_window_impl(display_id)
+    }
+
+    fn merge_display_window(&self, display_id: u16) -> Result<(), String> {
+        self.merge_display_window_internal(display_id)
+    }
+
+    fn detached_display_ids(&self) -> Vec<u16> {
+        self.session.detached_display_ids()
+    }
+
+    fn is_secondary_display_window(&self) -> bool {
+        self.secondary_display_id.is_some()
+    }
+
+    fn active_port_forward_count(&self) -> usize {
+        self.port_forward_runtime.as_ref().map_or(0, |pf| {
+            pf.active_count_for_session(
+                self.session.session_id(),
+                Some(self.session.effective_device_id()),
+            )
+        })
+    }
+
+    fn port_forward_rules(&self) -> Vec<PortForwardRuleView> {
+        self.session_port_forward_rules_impl()
+    }
+
+    fn is_local_port_available(&self, local_port: u16) -> bool {
+        self.session_is_local_port_available_impl(local_port)
+    }
+
+    fn recommend_available_local_port(&self, preferred: u16) -> u16 {
+        self.session_recommend_available_local_port_impl(preferred)
+    }
+
+    fn add_port_forward_rule(
+        &self,
+        name: Option<String>,
+        local_port: u16,
+        remote_host: String,
+        remote_port: u16,
+    ) -> Result<PortForwardRuleView, String> {
+        self.session_add_port_forward_rule_impl(name, local_port, remote_host, remote_port)
+    }
+
+    fn toggle_port_forward_rule(
+        &self,
+        rule_id: Uuid,
+        enabled: bool,
+    ) -> Result<PortForwardRuleView, String> {
+        self.session_toggle_port_forward_rule_impl(rule_id, enabled)
+    }
+
+    fn remove_port_forward_rule(&self, rule_id: Uuid) -> Result<(), String> {
+        self.session_remove_port_forward_rule_impl(rule_id)
+    }
+
+    fn subnet_routes(&self) -> Vec<SubnetRouteView> {
+        let Some(pf) = &self.port_forward_runtime else {
+            return Vec::new();
+        };
+        pf.subnet_routes()
+            .into_iter()
+            .map(|route| SubnetRouteView {
+                id: route.id,
+                cidr: route.cidr.display_string(),
+                label: route.label,
+                enabled: route.enabled,
+            })
+            .collect()
+    }
+
+    fn upsert_subnet_route(&self, cidr: &str, label: &str) -> Result<SubnetRouteView, String> {
+        let pf = self
+            .port_forward_runtime
+            .as_ref()
+            .ok_or_else(|| "当前会话尚未接入内网子网代理路由器".to_owned())?;
+        let device_id = self.session.effective_device_id();
+        let clean_label = if label.trim().is_empty() {
+            format!("{} 内网", cidr.trim())
+        } else {
+            label.trim().to_owned()
+        };
+        let route = pf
+            .upsert_subnet_route(cidr.trim(), device_id, clean_label)
+            .map_err(|err| err.to_string())?;
+        Ok(SubnetRouteView {
+            id: route.id,
+            cidr: route.cidr.display_string(),
+            label: route.label,
+            enabled: route.enabled,
+        })
+    }
+
+    fn remove_subnet_route(&self, route_id: Uuid) -> Result<(), String> {
+        let pf = self
+            .port_forward_runtime
+            .as_ref()
+            .ok_or_else(|| "当前会话尚未接入内网子网代理路由器".to_owned())?;
+        if pf.remove_subnet_route(route_id) {
+            Ok(())
+        } else {
+            Err("未找到对应的内网子网路由记录".to_owned())
+        }
+    }
+
+    fn copy_to_clipboard(&self, text: &str) -> Result<(), String> {
+        self.session_copy_to_clipboard_impl(text)
+    }
+
+    fn update_profile(&self, profile: StreamProfile) -> Result<(), String> {
+        profile.validate().map_err(|err| err.to_string())?;
+        let snap = self.session.snapshot();
+        let req_desc = format!(
+            "codec={:?} chroma={:?} depth={:?} fps={} max_kbps={}",
+            profile.preferred_codec,
+            profile.chroma,
+            profile.color_depth,
+            profile.target_fps,
+            profile.max_bitrate_kbps
+        );
+        let sid_str = self.session.session_id().to_string();
+        let link_ctx = format!(
+            "{:?}/{:?}/{}fps/rtt={}ms/link={:?}",
+            snap.telemetry.path_kind,
+            snap.telemetry.codec,
+            snap.profile.target_fps,
+            snap.telemetry.rtt_ms,
+            self.session.uu_engine_config().effective_link_mode()
+        );
+        nndesk_infrastructure::record_action_trace(nndesk_infrastructure::ActionTraceInput {
+            session_id: Some(sid_str.clone()),
+            category: "codec",
+            action: "update_profile",
+            requested: req_desc.clone(),
+            applied: "pending_host_negotiation".to_owned(),
+            status: nndesk_infrastructure::ActionTraceStatus::Requested,
+            reason: None,
+            link_context: Some(link_ctx.clone()),
+        });
+        self.session.remember_profile(profile.clone());
+        let sess = Arc::clone(&self.session);
+        self.session.runtime.spawn(async move {
+            if let Err(err) = sess.orchestrator.update_profile_hot(profile).await {
+                sess.clear_optimistic_profile();
+                nndesk_infrastructure::record_action_trace(
+                    nndesk_infrastructure::ActionTraceInput {
+                        session_id: Some(sid_str),
+                        category: "codec",
+                        action: "update_profile",
+                        requested: req_desc,
+                        applied: "unchanged".to_owned(),
+                        status: nndesk_infrastructure::ActionTraceStatus::Failed,
+                        reason: Some(err.to_string()),
+                        link_context: Some(link_ctx),
+                    },
+                );
+                warn!("热切换串流画质档位失败：{err}");
+            }
+        });
+        Ok(())
+    }
+
+    fn set_force_relay(&self, enabled: bool) -> Result<(), String> {
+        // 先同步预检中继可用性：不可用时直接把中文原因交给 UI 横幅，绝不静默跳过。
+        self.session.precheck_force_relay(enabled)?;
+        let sess = Arc::clone(&self.session);
+        self.session.runtime.spawn(async move {
+            if let Err(err) = sess.apply_force_relay(enabled).await {
+                warn!(enabled, "切换会话安全中转路径失败：{err}");
+            }
+        });
+        Ok(())
+    }
+
+    fn is_force_relay_enabled(&self) -> bool {
+        self.session.is_force_relay_enabled()
+    }
+
+    /// 异步拨号完成后由 UI 轮询消费错误，避免同步派发被误判为切换成功。
+    fn take_force_relay_error(&self) -> Option<String> {
+        self.session.take_force_relay_error()
+    }
+
+    fn request_idr(&self, reason: IdrReason) -> Result<(), String> {
+        let orch = Arc::clone(&self.session.orchestrator);
+        let sec_id = self.secondary_display_id;
+        self.session.runtime.spawn(async move {
+            let res = match sec_id {
+                Some(did) => orch.request_idr_for_display(did, reason).await,
+                None => orch.request_idr(reason).await,
+            };
+            if let Err(err) = res {
+                warn!("请求远端 IDR 关键帧失败：{err}");
+            }
+        });
+        Ok(())
+    }
+
+    fn set_privacy_screen(&self, enabled: bool) -> Result<(), String> {
+        self.spawn_control(
+            ControlMessage::PrivacyScreen { enabled },
+            "set_privacy_screen",
+        )
+    }
+
+    fn set_lock_remote_input(&self, locked: bool) -> Result<(), String> {
+        self.spawn_control(
+            ControlMessage::LockRemoteInput { locked },
+            "set_lock_remote_input",
+        )
+    }
+
+    fn set_host_muted(&self, muted: bool) -> Result<(), String> {
+        self.set_host_muted_impl(muted)
+    }
+
+    fn set_mic_passthrough(&self, enabled: bool) -> Result<(), String> {
+        self.set_mic_passthrough_impl(enabled)
+    }
+
+    fn set_voice_intercom(&self, enabled: bool) -> Result<(), String> {
+        self.set_voice_intercom_impl(enabled)
+    }
+
+    fn clear_pending_voice_requests(&self) {
+        self.session.clear_pending_voice_requests();
+    }
+
+    fn set_always_on_top(&self, enabled: bool) -> Result<(), String> {
+        self.set_always_on_top_impl(enabled)
+    }
+
+    fn send_power_action(&self, action: RemotePowerAction) -> Result<(), String> {
+        self.spawn_control(ControlMessage::PowerAction(action), "send_power_action")
+    }
+
+    fn capture_screenshot(&self) -> Result<String, String> {
+        self.capture_screenshot_impl()
+    }
+
+    fn export_diagnostics(&self) -> Result<String, String> {
+        self.export_diagnostics_impl()
+    }
+
+    fn upload_dropped_files(&self, paths: Vec<String>) -> Result<(), String> {
+        self.upload_dropped_files_at_impl(paths, None)
+    }
+
+    fn upload_dropped_files_at(
+        &self,
+        paths: Vec<String>,
+        drop_target: Option<(u16, u16, u16)>,
+    ) -> Result<(), String> {
+        self.upload_dropped_files_at_impl(paths, drop_target)
+    }
+
+    fn open_file_transfer(&self) -> Result<(), String> {
+        let tx = self
+            .window_cmd_tx
+            .as_ref()
+            .ok_or("当前会话未挂载主控制台窗口")?;
+        let _ = tx.send(WindowCommand::OpenFileTransferWindow {
+            device_id: self.session.effective_device_id(),
+        });
+        Ok(())
+    }
+
+    fn open_port_forward(&self) -> Result<(), String> {
+        let tx = self
+            .window_cmd_tx
+            .as_ref()
+            .ok_or("当前会话未挂载主控制台窗口")?;
+        let _ = tx.send(WindowCommand::OpenConsolePortForwardDrawer {
+            device_id: Some(self.session.effective_device_id()),
+        });
+        Ok(())
+    }
+
+    fn open_remote_terminal(&self) -> Result<(), String> {
+        let tx = self
+            .window_cmd_tx
+            .as_ref()
+            .ok_or("当前会话未挂载主控制台窗口")?;
+        let _ = tx.send(WindowCommand::OpenTerminalWindow {
+            device_id: self.session.effective_device_id(),
+        });
+        Ok(())
+    }
+
+    fn open_shortcut_settings(&self) -> Result<(), String> {
+        if let Some(tx) = &self.window_cmd_tx {
+            let _ = tx.send(WindowCommand::OpenConsoleShortcutSettings);
+        }
+        Ok(())
+    }
+
+    /// 触发一次有界手动重连；早期失败（阶段/代次尚未推进）必须写入一次性错误槽并立即唤醒 UI，
+    /// 避免等待覆盖层/失败卡片上的「重新连接」按钮永久停留在加载态。
+    fn reconnect(&self) -> Result<(), String> {
+        let session = Arc::clone(&self.session);
+        let reconnect_error = Arc::clone(&self.reconnect_error);
+        *reconnect_error.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        self.session.runtime.spawn(async move {
+            let deadline = ShutdownDeadline::from_timeout(Duration::from_secs(25));
+            if let Err(err) = session
+                .reconnect_and_restart("user requested reconnect", deadline)
+                .await
+            {
+                warn!("主控端手动重连失败：{err}");
+                *reconnect_error.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some(format_manual_reconnect_failure(&err));
+                session.notify_all_session_windows();
+            }
+        });
+        Ok(())
+    }
+
+    fn take_reconnect_error(&self) -> Option<String> {
+        self.reconnect_error
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+    }
+
+    fn disconnect(&self, reason: &str) -> Result<(), String> {
+        self.disconnect_impl(reason)
+    }
+
+    fn disconnect_with_auto_lock(&self, lock_before_disconnect: bool) -> Result<(), String> {
+        self.disconnect_with_auto_lock_impl(lock_before_disconnect)
+    }
+
+    fn local_display_spec(&self) -> Option<VirtualDisplaySpec> {
+        self.local_display_spec_impl()
+    }
+
+    fn mac_key_mapping(&self) -> MacKeyMapping {
+        self.session.mac_key_mapping()
+    }
+
+    fn set_local_cursor_hidden(&self, hidden: bool) {
+        self.pointer_lock.set_window_cursor_hidden(hidden);
+        let prev = self.local_cursor_hidden.swap(hidden, Ordering::AcqRel);
+        if prev == hidden {
+            return;
+        }
+        if hidden {
+            if HIDDEN_CURSOR_OWNERS.fetch_add(1, Ordering::AcqRel) == 0 {
+                self.apply_or_dispatch_cursor_visibility();
+            }
+        } else {
+            self.release_hidden_cursor_owner();
+        }
+    }
+
+    fn supports_native_os_cursor(&self) -> bool {
+        cfg!(windows)
+    }
+
+    fn set_native_cursor_shape(&self, update: Option<&nndesk_application::CursorShapeUpdate>) {
+        self.pointer_lock.set_native_cursor_shape(update);
+    }
+
+    fn set_native_cursor_active(&self, active: bool, remote_hidden: bool) {
+        self.pointer_lock
+            .set_native_cursor_active(active, remote_hidden);
+    }
+
+    fn poll_system_control_acks(&self) -> Vec<SystemControlAck> {
+        let after = self.last_seen_ack_seq.load(Ordering::Acquire);
+        let (newest, acks) = self.session.system_control_acks_since(after);
+        if newest > after {
+            self.last_seen_ack_seq.store(newest, Ordering::Release);
+        }
+        acks
+    }
+    fn set_privacy_mode(&self, mode: PrivacyScreenMode) -> Result<(), String> {
+        self.spawn_control(ControlMessage::SetPrivacyMode { mode }, "set_privacy_mode")
+    }
+    fn set_lock_on_disconnect(&self, enabled: bool) {
+        self.session.set_lock_on_disconnect(enabled);
+    }
+    fn set_restore_host_audio(&self, restore_on_disconnect: bool) -> Result<(), String> {
+        self.spawn_control(
+            ControlMessage::SetRestoreHostAudio {
+                restore_on_disconnect,
+            },
+            "set_restore_host_audio",
+        )
+    }
+    fn set_audio_volume(&self, volume: f32) -> Result<(), String> {
+        self.session.set_audio_volume(volume);
+        Ok(())
+    }
+    fn audio_volume(&self) -> f32 {
+        self.session.audio_volume()
+    }
+    fn audio_output_devices(&self) -> Vec<AudioDeviceItem> {
+        self.session.local_audio_output_devices()
+    }
+    fn selected_audio_output_device(&self) -> Option<String> {
+        self.session.selected_local_audio_output_device()
+    }
+    fn select_audio_output_device(&self, device_id: Option<String>) -> Result<(), String> {
+        self.session.select_local_audio_output_device(device_id)
+    }
+    fn audio_input_devices(&self) -> Vec<AudioDeviceItem> {
+        self.session.local_audio_input_devices()
+    }
+    fn selected_audio_input_device(&self) -> Option<String> {
+        self.session.selected_local_audio_input_device()
+    }
+    fn select_audio_input_device(&self, device_id: Option<String>) -> Result<(), String> {
+        self.session.select_local_audio_input_device(device_id)
+    }
+    fn set_hardware_codec(&self, enabled: bool) -> Result<(), String> {
+        self.session.set_prefer_hardware_decoder(enabled);
+        self.spawn_control(
+            ControlMessage::SetHardwareCodec { enabled },
+            "set_hardware_codec",
+        )
+    }
+    fn request_display_modes(&self, display_id: u16) -> Result<(), String> {
+        self.spawn_control(
+            ControlMessage::ListDisplayModes { display_id },
+            "request_display_modes",
+        )
+    }
+    fn available_display_modes(&self, display_id: u16) -> Vec<DisplayModeDescriptor> {
+        self.session.available_display_modes(display_id)
+    }
+    fn set_display_mode(
+        &self,
+        display_id: u16,
+        width: u32,
+        height: u32,
+        refresh_hz: u16,
+    ) -> Result<(), String> {
+        self.spawn_control(
+            ControlMessage::SetDisplayMode {
+                display_id,
+                width,
+                height,
+                refresh_hz,
+            },
+            "set_display_mode",
+        )
+    }
+    fn set_display_scale(&self, display_id: u16, scale_percent: u16) -> Result<(), String> {
+        self.spawn_control(
+            ControlMessage::SetDisplayDpiScale {
+                display_id,
+                scale_percent,
+            },
+            "set_display_scale",
+        )
+    }
+    fn set_keyboard_hook_state(&self, canvas_active: bool, capture_system_combos: bool) {
+        let hwnd = self
+            .window_target
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .as_ref()
+            .and_then(|target| target.win32_hwnd)
+            .unwrap_or(0);
+        let generation = self.hook_generation.load(Ordering::Acquire);
+        self.keyboard_hook.update_capture_target(
+            hwnd,
+            KeyboardCaptureMode::Desktop,
+            generation,
+            canvas_active,
+            capture_system_combos,
+        );
+    }
+    /// 同步钩子捕获路径的修饰键映射策略快照：钩子线程只做一次原子读，绝不查询会话快照或偏好锁。
+    fn set_hook_modifier_policy(&self, policy: ModifierMappingPolicy) {
+        self.hook_modifier_policy.store(policy);
+    }
+    /// 切换锁鼠模式：退出锁鼠时同步清空残留的相对位移累加器，防止切回绝对模式后光标被旧相对增量拉偏。
+    fn set_pointer_lock_active(&self, active: bool) {
+        if !active {
+            self.mouse_coalescer.clear_pending_relative();
+        }
+        self.pointer_lock.set_active(active);
+    }
+    fn set_window_opacity(&self, opacity: f32) -> Result<(), String> {
+        self.set_window_opacity_impl(opacity)
+    }
+    fn set_mini_window_mode(&self, enabled: bool) -> Result<(), String> {
+        self.set_mini_window_mode_impl(enabled)
+    }
+    fn request_input_elevation(&self) -> Result<(), String> {
+        self.request_input_elevation_impl()
+    }
+    fn local_net_env_snapshot(&self) -> PeerNetEnvSnapshot {
+        self.local_net_env_snapshot_impl()
+    }
+    fn diagnostic_direct_endpoints(&self) -> Vec<String> {
+        self.diagnostic_direct_endpoints_impl()
+    }
+    fn run_link_diagnostics(&self) -> Result<LinkDiagReport, String> {
+        self.run_link_diagnostics_impl()
+    }
+    fn pre_paste_clipboard_sync(&self) {
+        self.pre_paste_clipboard_sync_impl();
+    }
+    fn offered_remote_files_summary(&self) -> Option<OfferedRemoteFilesSummary> {
+        self.offered_remote_files_summary_impl()
+    }
+    fn has_offered_remote_files(&self) -> bool {
+        self.has_offered_remote_files_impl()
+    }
+    fn begin_virtual_file_drag_out(&self) -> Result<(), String> {
+        self.begin_virtual_file_drag_out_impl()
+    }
+    fn save_offered_remote_files(&self) -> Result<String, String> {
+        self.save_offered_remote_files_impl()
+    }
+    fn send_whiteboard_event(
+        &self,
+        event: nndesk_application::WhiteboardEvent,
+    ) -> Result<(), String> {
+        self.spawn_control(ControlMessage::WhiteboardEvent(event), "whiteboard_event")
+    }
+    fn send_remote_print(
+        &self,
+        file_name: String,
+        mime_type: String,
+        payload: Vec<u8>,
+    ) -> Result<String, String> {
+        let clean = nndesk_infrastructure::sanitize_print_file_name(&file_name)?;
+        if payload.len() > nndesk_infrastructure::MAX_REMOTE_PRINT_BYTES {
+            return Err("远程打印文件超过 3 MiB 上限".to_owned());
+        }
+        let job_id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(1);
+        self.spawn_control(
+            ControlMessage::RemotePrintRequest {
+                job_id,
+                file_name: clean.clone(),
+                mime_type,
+                payload,
+            },
+            "remote_print_request",
+        )?;
+        Ok(format!("已发送远程打印任务：{clean}（任务 #{job_id}）"))
+    }
+    fn print_current_screen(&self) -> Result<String, String> {
+        let png_path = self.capture_screenshot()?;
+        let bytes =
+            std::fs::read(&png_path).map_err(|err| format!("读取截屏用于打印失败：{err}"))?;
+        let file_name = std::path::Path::new(&png_path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("nndesk-screen.png")
+            .to_owned();
+        self.send_remote_print(file_name, "image/png".to_owned(), bytes)
+    }
+    fn pick_and_send_remote_print(&self) -> Result<String, String> {
+        let Some((file_name, mime_type, payload)) = nndesk_infrastructure::pick_local_print_file()?
+        else {
+            return Ok("已取消远程打印文件选择".to_owned());
+        };
+        self.send_remote_print(file_name, mime_type, payload)
+    }
+    fn current_link_mode(&self) -> nndesk_domain::LinkAlgorithmMode {
+        self.session.uu_engine_config().effective_link_mode()
+    }
+    fn carrier_handoff_snapshot(&self) -> nndesk_domain::CarrierHandoffSnapshot {
+        if let Some(ui) = &self.ui_bridge {
+            return ui.carrier_handoff_snapshot();
+        }
+        nndesk_domain::CarrierHandoffSnapshot {
+            active_mode: self.current_link_mode(),
+            ..nndesk_domain::CarrierHandoffSnapshot::default()
+        }
+    }
+    fn switch_transport_protocol_smooth(
+        &self,
+        mode: nndesk_domain::LinkAlgorithmMode,
+    ) -> Result<String, String> {
+        if let Some(ui) = &self.ui_bridge {
+            let snap = ui.switch_transport_protocol_smooth(mode)?;
+            let ms = snap.last_switch_ms.unwrap_or(0);
+            return Ok(format!(
+                "已平滑切换至{}（Epoch #{} · {}ms · 零断流）",
+                snap.active_mode.label(),
+                snap.epoch,
+                ms
+            ));
+        }
+        let next_cfg = nndesk_transport::CarrierHandoffController::build_target_config(
+            &self.session.uu_engine_config(),
+            mode,
+        );
+        self.session.set_uu_engine_config(next_cfg);
+        let _ = self.request_idr(IdrReason::PacketLoss);
+        Ok(format!("已热切换至{}（已对齐 IDR 关键帧）", mode.label()))
+    }
+    fn fullscreen_exit_shortcut(&self) -> nndesk_ui::FullscreenExitShortcut {
+        self.ui_bridge
+            .as_ref()
+            .map(|ui| ui.ui_preferences().fullscreen_exit_shortcut)
+            .unwrap_or_default()
+    }
+    fn is_autozoom_recording(&self) -> bool {
+        self.ui_bridge.as_ref().is_some_and(|ui| {
+            ui.tutorial_studio_snapshot().recording_state
+                != nndesk_domain::TutorialRecordingState::Idle
+        })
+    }
+    fn toggle_session_autozoom_recording(&self) -> Result<String, String> {
+        let ui = self
+            .ui_bridge
+            .as_ref()
+            .ok_or_else(|| "当前会话未挂载教程与跟鼠录屏引擎".to_owned())?;
+        let snap = ui.tutorial_studio_snapshot();
+        if snap.recording_state != nndesk_domain::TutorialRecordingState::Idle {
+            let done = ui.tutorial_stop_and_generate()?;
+            if let Some(video) = done.active_tutorial.and_then(|t| t.video_artifact) {
+                let mb = video.file_size_bytes as f64 / (1024.0 * 1024.0);
+                return Ok(format!(
+                    "跟鼠 MP4 录屏已保存（{:.1} MB · {}）：{}",
+                    mb, video.file_name, video.full_path
+                ));
+            }
+            return Ok("已停止远程会话跟鼠录屏，可在「图文教程」查看产物".to_owned());
+        }
+
+        // 读取当前远程会话窗口精确像素矩形，将跟鼠缩放严格锁死在会话窗口内不越界
+        let mut cfg = snap.video_config;
+        cfg.record_video = true;
+        cfg.auto_zoom_follow_cursor = true;
+        cfg.capture_region = self.current_window_record_region();
+        let region_desc = cfg
+            .capture_region
+            .map(|r| format!("已锁会话窗 {}×{}", r.width, r.height))
+            .unwrap_or_else(|| "全主屏模式".to_owned());
+        let _ = ui.tutorial_update_video_config(cfg);
+
+        let title = format!("远程会话录屏 · {}", self.session.device_name());
+        ui.tutorial_start_recording(Some(&title))?;
+        Ok(format!(
+            "已开始宣传片级跟鼠 MP4 录屏（{region_desc}），再次点击即可封口保存"
+        ))
+    }
+}

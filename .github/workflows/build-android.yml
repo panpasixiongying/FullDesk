@@ -1,0 +1,86 @@
+name: FullDesk Android APK CI
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+    paths:
+      - "mobile-ffi/**"
+      - "apps/android/**"
+      - "client/crates/domain/**"
+      - "client/crates/protocol/**"
+      - "client/crates/application/**"
+      - "client/crates/transport/**"
+      - ".github/workflows/build-android.yml"
+  pull_request:
+    paths:
+      - "mobile-ffi/**"
+      - "apps/android/**"
+      - ".github/workflows/build-android.yml"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-android-apk:
+    name: Build FullDesk Android APK (arm64-v8a)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          targets: aarch64-linux-android
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            mobile-ffi -> mobile-ffi/target
+
+      - name: Verify mobile-ffi Rust Contract Tests & Clippy
+        working-directory: mobile-ffi
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+
+      - name: Install Android NDK & cargo-ndk
+        run: |
+          sdkmanager --install "ndk;27.2.12479018" "platforms;android-35" "build-tools;35.0.0"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          cargo install cargo-ndk --locked
+
+      - name: Cross-Compile libfulldesk_mobile_ffi.so (arm64-v8a)
+        working-directory: mobile-ffi/android-so
+        run: |
+          mkdir -p ../../apps/android/app/src/main/jniLibs
+          cargo ndk -t arm64-v8a -o ../../apps/android/app/src/main/jniLibs build --release
+
+      - name: Build FullDesk Release APK with Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.10.2
+
+      - name: Assemble Android Release APK
+        working-directory: apps/android
+        run: |
+          gradle assembleRelease --no-daemon --stacktrace
+          mkdir -p ../../release-stage
+          cp app/build/outputs/apk/release/app-release.apk ../../release-stage/FullDesk-android-arm64.apk
+          (cd ../../release-stage && sha256sum FullDesk-android-arm64.apk > FullDesk-android-arm64.apk.sha256)
+          ls -lh ../../release-stage/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FullDesk-android-arm64-apk
+          path: |
+            release-stage/FullDesk-android-arm64.apk
+            release-stage/FullDesk-android-arm64.apk.sha256

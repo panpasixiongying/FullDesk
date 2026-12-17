@@ -1,0 +1,117 @@
+<!-- @author kongweiguang -->
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="580" viewBox="0 0 1200 580" role="img" aria-labelledby="title desc">
+  <title id="title">nnDesk 低延迟媒体管线与 9-Crate DDD 架构</title>
+  <desc id="desc">展示 nnDesk 被控端跨平台采集与硬件编码、Iroh 1.5 四平面 QUIC 复用通道、主控端硬件解码与 GPUI 原生界面，以及 9 个 Rust crate 的单向 DDD 依赖分层。</desc>
+
+  <defs>
+    <linearGradient id="arch-bg" x1="0" y1="0" x2="1200" y2="580" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0D121D"/>
+      <stop offset="100%" stop-color="#131B2B"/>
+    </linearGradient>
+    <linearGradient id="arch-blue" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#1E8BFF"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <marker id="arr-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M1 1.5L8.5 5L1 8.5Z" fill="#38BDF8"/>
+    </marker>
+    <marker id="arr-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M1 1.5L8.5 5L1 8.5Z" fill="#64748B"/>
+    </marker>
+  </defs>
+
+  <rect width="1200" height="580" rx="22" fill="url(#arch-bg)"/>
+  <rect x="1" y="1" width="1198" height="578" rx="21" fill="none" stroke="#FFFFFF" stroke-opacity="0.09" stroke-width="1.5"/>
+
+  <g id="header" transform="translate(48 44)">
+    <rect x="0" y="-22" width="10" height="28" rx="5" fill="url(#arch-blue)"/>
+    <text x="22" y="0" fill="#F8FAFC" font-size="28" font-weight="700" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">nnDesk · 低延迟管线与 DDD 架构</text>
+    <text x="22" y="30" fill="#94A3B8" font-size="18" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">原生采集硬编 · 四平面 QUIC 优先级隔离 · cargo xtask ci 单向依赖门禁</text>
+  </g>
+
+  <g id="host-col" transform="translate(48 102)">
+    <rect width="320" height="304" rx="14" fill="#162033" stroke="#334155" stroke-width="1.5"/>
+    <text x="20" y="34" fill="#38BDF8" font-size="20" font-weight="700" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif">被控端 Host 管线</text>
+
+    <rect x="18" y="50" width="284" height="68" rx="10" fill="#101827" stroke="#1E8BFF" stroke-opacity="0.45"/>
+    <text x="32" y="78" fill="#F1F5F9" font-size="20" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif">原生桌面采集</text>
+    <text x="32" y="104" fill="#94A3B8" font-size="18" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">DXGI · SCK · PipeWire/X11</text>
+
+    <rect x="18" y="130" width="284" height="72" rx="10" fill="#101827" stroke="#1E8BFF" stroke-opacity="0.45"/>
+    <text x="32" y="158" fill="#F1F5F9" font-size="20" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif">硬件低延迟编码</text>
+    <text x="32" y="186" fill="#93C5FD" font-size="18" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">NVENC 4:4:4 · VT · MF · SW</text>
+
+    <rect x="18" y="214" width="284" height="72" rx="10" fill="#101827" stroke="#334155"/>
+    <text x="32" y="242" fill="#F1F5F9" font-size="20" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif">音频 · 输入 · 系统</text>
+    <text x="32" y="270" fill="#94A3B8" font-size="18" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">WASAPI · HID · 隐私/超级屏</text>
+  </g>
+
+  <line x1="376" y1="254" x2="416" y2="254" stroke="#38BDF8" stroke-width="2.5" marker-end="url(#arr-cyan)"/>
+
+  <g id="quic-col" transform="translate(426 102)">
+    <rect width="348" height="304" rx="14" fill="#131E33" stroke="#1E8BFF" stroke-opacity="0.55" stroke-width="1.5"/>
+    <text x="20" y="34" fill="#60A5FA" font-size="20" font-weight="700" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif">Iroh 1.5 四平面 QUIC</text>
+
+    <rect x="18" y="50" width="312" height="52" rx="8" fill="#0F291E" stroke="#22C55E" stroke-opacity="0.45"/>
+    <text x="30" y="83" fill="#4ADE80" font-size="19" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif">P0 可靠流 · 鉴权 / 按键 / 控制</text>
+
+    <rect x="18" y="110" width="312" height="52" rx="8" fill="#0F243B" stroke="#38BDF8" stroke-opacity="0.45"/>
+    <text x="30" y="143" fill="#38BDF8" font-size="19" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif">P1 Datagram · 鼠标 / 音频 / RTT</text>
+
+    <rect x="18" y="170" width="312" height="52" rx="8" fill="#172554" stroke="#60A5FA" stroke-opacity="0.5"/>
+    <text x="30" y="203" fill="#93C5FD" font-size="19" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif">P2 视频流 · 拥塞 reset 弃旧帧</text>
+
+    <rect x="18" y="230" width="312" height="56" rx="8" fill="#1E293B" stroke="#64748B" stroke-opacity="0.55"/>
+    <text x="30" y="255" fill="#E2E8F0" font-size="19" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif">P3 批量流 · 文件 / 端口映射</text>
+    <text x="30" y="277" fill="#94A3B8" font-size="16" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">16KiB 切片限窗 · 不抢占画面</text>
+  </g>
+
+  <line x1="782" y1="254" x2="822" y2="254" stroke="#38BDF8" stroke-width="2.5" marker-end="url(#arr-cyan)"/>
+
+  <g id="viewer-col" transform="translate(832 102)">
+    <rect width="320" height="304" rx="14" fill="#162033" stroke="#334155" stroke-width="1.5"/>
+    <text x="20" y="34" fill="#38BDF8" font-size="20" font-weight="700" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif">主控端 GPUI 渲染</text>
+
+    <rect x="18" y="50" width="284" height="68" rx="10" fill="#101827" stroke="#1E8BFF" stroke-opacity="0.45"/>
+    <text x="32" y="78" fill="#F1F5F9" font-size="20" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif">硬件解码与零积压</text>
+    <text x="32" y="104" fill="#94A3B8" font-size="18" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">D3D11VA · VT · 最新帧槽</text>
+
+    <rect x="18" y="130" width="284" height="72" rx="10" fill="#101827" stroke="#1E8BFF" stroke-opacity="0.45"/>
+    <text x="32" y="158" fill="#F1F5F9" font-size="20" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif">GPUI + gpui-kit 界面</text>
+    <text x="32" y="186" fill="#93C5FD" font-size="18" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif">主控台 · 会话窗 · 控制中心</text>
+
+    <rect x="18" y="214" width="284" height="72" rx="10" fill="#101827" stroke="#334155"/>
+    <text x="32" y="242" fill="#F1F5F9" font-size="20" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif">安全存储与云同步</text>
+    <text x="32" y="270" fill="#94A3B8" font-size="18" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">SQLite · Vault · 自建服</text>
+  </g>
+
+  <g id="ddd-band" transform="translate(48 430)">
+    <rect width="1104" height="116" rx="14" fill="#101827" stroke="#334155" stroke-width="1.5"/>
+    <text x="22" y="34" fill="#E2E8F0" font-size="20" font-weight="700" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif">9-Crate DDD 单向依赖（由 xtask 静态校验）</text>
+
+    <rect x="22" y="50" width="166" height="48" rx="8" fill="#1E293B" stroke="#38BDF8" stroke-opacity="0.5"/>
+    <text x="105" y="81" text-anchor="middle" fill="#F8FAFC" font-size="19" font-weight="600" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">domain</text>
+
+    <line x1="196" y1="74" x2="218" y2="74" stroke="#64748B" stroke-width="2" marker-end="url(#arr-muted)"/>
+
+    <rect x="224" y="50" width="174" height="48" rx="8" fill="#1E293B" stroke="#38BDF8" stroke-opacity="0.5"/>
+    <text x="311" y="81" text-anchor="middle" fill="#F8FAFC" font-size="19" font-weight="600" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">protocol</text>
+
+    <line x1="406" y1="74" x2="428" y2="74" stroke="#64748B" stroke-width="2" marker-end="url(#arr-muted)"/>
+
+    <rect x="434" y="50" width="196" height="48" rx="8" fill="#1E293B" stroke="#38BDF8" stroke-opacity="0.5"/>
+    <text x="532" y="81" text-anchor="middle" fill="#F8FAFC" font-size="19" font-weight="600" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">application</text>
+
+    <line x1="638" y1="74" x2="660" y2="74" stroke="#64748B" stroke-width="2" marker-end="url(#arr-muted)"/>
+
+    <rect x="666" y="50" width="234" height="48" rx="8" fill="#172554" stroke="#60A5FA" stroke-opacity="0.6"/>
+    <text x="783" y="71" text-anchor="middle" fill="#BFDBFE" font-size="17" font-weight="600" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">transport · media</text>
+    <text x="783" y="92" text-anchor="middle" fill="#BFDBFE" font-size="17" font-weight="600" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">infra · ui</text>
+
+    <line x1="908" y1="74" x2="930" y2="74" stroke="#64748B" stroke-width="2" marker-end="url(#arr-muted)"/>
+
+    <rect x="936" y="50" width="146" height="48" rx="8" fill="#0F291E" stroke="#22C55E" stroke-opacity="0.55"/>
+    <text x="1009" y="71" text-anchor="middle" fill="#86EFAC" font-size="17" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">desktop</text>
+    <text x="1009" y="92" text-anchor="middle" fill="#86EFAC" font-size="17" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">&amp; host</text>
+  </g>
+</svg>

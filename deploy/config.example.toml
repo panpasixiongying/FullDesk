@@ -1,0 +1,33 @@
+# FullDesk Server 生产推荐配置模板（复制为 config.toml 并替换域名/公网 IP）
+
+bind = "0.0.0.0:21116"
+data_dir = "/opt/fulldesk/data"
+web_dir = "/opt/fulldesk/web"
+
+# 内置 Iroh 中继 + QUIC QAD（配置 HTTPS 域名时改为 https://desk.example.com/relay）
+relay_bind = "0.0.0.0:3340"
+relay_quic_bind = "0.0.0.0:7842"
+public_relay_url = "https://desk.example.com/relay"
+public_relay_quic_host = "desk.example.com"
+public_relay_quic_port = 7842
+disable_embedded_relay = false
+disable_relay_quic = false
+
+# 双端口 STUN（辅助跨公网 NAT 拓扑识别与 P2P 提速打洞）
+stun_bind = "0.0.0.0:3478"
+stun_alt_bind = "0.0.0.0:3479"
+public_stun_host = "desk.example.com"
+public_stun_ports = [3478, 3479]
+disable_embedded_stun = false
+
+# FF 数据面多端口 QoS 探测回显
+qos_probe_binds = ["0.0.0.0:21121", "0.0.0.0:21122"]
+
+# 公测/生产安全加固：建议使用邀请码模式（"invite"）或开启单 IP 接口限流
+registration_mode = "invite"
+max_api_rpm_per_ip = 180
+heartbeat_ttl_secs = 90
+session_ttl_secs = 2592000
+
+# 反代部署（Caddy / Nginx）时将本机环回加入可信代理，准确记录客户端真实 IP
+trusted_proxies = ["127.0.0.1", "::1"]

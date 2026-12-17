@@ -1,0 +1,536 @@
+//! AIMD / GCC-Lite 自适应码率（ABR）与抗 Wi-Fi AWDL 抖动拥塞反馈控制器。
+//!
+//! 核心机制：
+//! - **抗 AWDL 短窗最小 RTT 排队延迟**：基于 `1s window_min_rtt_ms - 20s baseline_min_rtt_ms` 衡量真实持续排队延迟，
+//!   免疫 macOS Wi-Fi 每 `524ms` 离信道 `~90ms` 的周期脉冲，同时精准捕捉持续 `> 1s` 的真实 Bufferbloat；
+//! - **QUIC `path_id` 切换即时重置基线**：解决同为 `DirectLan`（有线切 Wi-Fi）时旧亚毫秒基线残留导致的虚假拥塞锁死；
+//! - **`IdleHold` 空闲冻结与唤醒预热**：无常规运动帧或仅发送 `1~2fps` 静态保活脉冲帧时严禁盲目爬升码率。
+//!
+//! @author kongweiguang
+
+use std::time::Instant;
+
+use iroh::endpoint::PathId;
+use nndesk_application::ports::transport::PeerConnectionStats;
+use nndesk_domain::{StreamProfile, TransportPathKind, UuEngineConfig, UuEngineTelemetry};
+use nndesk_uu_engine::{
+    UuSessionRuntime, alr::AlrProbeAction, traffic_monitor::TrafficWindowSample,
+};
+
+pub use crate::abr_config::{AbrConfig, initial_bitrate_for_path};
+use crate::{
+    abr_config::{RELAY_EMERGENCY_MIN_BITRATE_KBPS, path_tier},
+    stats::SlidingMinRttTracker,
+};
+
+/// 采样到的实时链路拥塞等级。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CongestionLevel {
+    Healthy,
+    Mild,
+    Severe,
+}
+
+/// 单次 ABR 决策的主要原因，便于遥测日志与性能面板归因。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AbrAdjustmentReason {
+    Initial,
+    Throttled,
+    PathChanged,
+    SevereCongestion,
+    MildCongestion,
+    QueueBackpressure,
+    AdditiveRecovery,
+    /// 桌面静止或仅发送 1~2fps 静态保活脉冲帧时冻结加性探测，防止静置期间盲目推满码率。
+    IdleHold,
+    /// UU ALR 开关生效：离开静态画面后执行 2x 有界快探测，避免前 1~2 秒糊屏。
+    AlrFastWakeup,
+    Steady,
+}
+
+/// 喂给 ABR 控制器的单次实时网络与队列观测样本。
+#[derive(Clone, Debug, PartialEq)]
+pub struct AbrSample {
+    pub stats: PeerConnectionStats,
+    pub dropped_video_frames: u64,
+    pub sampled_at: Instant,
+}
+
+/// 喂给 ABR 控制器的高精度微秒浮点 RTT、滑动最小 RTT 窗口、QUIC `PathId` 与媒体发送活跃度上下文。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AbrLinkActivity {
+    pub rtt_ms_f32: Option<f32>,
+    pub window_min_rtt_ms: Option<f32>,
+    pub baseline_min_rtt_ms: Option<f32>,
+    /// 产生 `window_min_rtt_ms` / `baseline_min_rtt_ms` 时的原始采样 RTT（用于识别 WebRTC P2P 外部覆写 `rtt_ms_f32`）。
+    pub windows_source_rtt_ms: Option<f32>,
+    pub quic_path_id: Option<PathId>,
+    pub window_sent_packets: Option<u64>,
+    pub regular_video_frames_sent: u64,
+    pub keepalive_frames_sent: u64,
+    pub delta_stream_resets: u64,
+}
+
+impl AbrLinkActivity {
+    /// 构造常规活跃运动窗口的采样上下文。
+    pub const fn active_motion(
+        rtt_ms_f32: f32,
+        window_sent_packets: u64,
+        regular_video_frames_sent: u64,
+    ) -> Self {
+        Self {
+            rtt_ms_f32: Some(rtt_ms_f32),
+            window_min_rtt_ms: None,
+            baseline_min_rtt_ms: None,
+            windows_source_rtt_ms: None,
+            quic_path_id: None,
+            window_sent_packets: Some(window_sent_packets),
+            regular_video_frames_sent,
+            keepalive_frames_sent: 0,
+            delta_stream_resets: 0,
+        }
+    }
+
+    /// 构造完全静默或仅含 1~2fps 静态保活脉冲帧的空闲窗口上下文。
+    pub const fn idle_or_keepalive(
+        rtt_ms_f32: f32,
+        window_sent_packets: u64,
+        keepalive_frames_sent: u64,
+    ) -> Self {
+        Self {
+            rtt_ms_f32: Some(rtt_ms_f32),
+            window_min_rtt_ms: None,
+            baseline_min_rtt_ms: None,
+            windows_source_rtt_ms: None,
+            quic_path_id: None,
+            window_sent_packets: Some(window_sent_packets),
+            regular_video_frames_sent: 0,
+            keepalive_frames_sent,
+            delta_stream_resets: 0,
+        }
+    }
+
+    /// 链式附加当前活跃 QUIC 路径标识（用于在同 `TransportPathKind` 物理网卡切换时立即重置 RTT 基线）。
+    pub const fn with_quic_path_id(mut self, path_id: PathId) -> Self {
+        self.quic_path_id = Some(path_id);
+        self
+    }
+
+    /// 链式附加高频采样器计算的 `1s` 短窗最小 RTT 与 `20s` 基线最小 RTT，并锚定采样源 RTT。
+    pub const fn with_rtt_windows(
+        mut self,
+        window_min_rtt_ms: f32,
+        baseline_min_rtt_ms: f32,
+    ) -> Self {
+        self.window_min_rtt_ms = Some(window_min_rtt_ms);
+        self.baseline_min_rtt_ms = Some(baseline_min_rtt_ms);
+        self.windows_source_rtt_ms = self.rtt_ms_f32;
+        self
+    }
+}
+
+/// ABR 控制器输出的平滑码率与帧率建议。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AbrDecision {
+    pub recommended_bitrate_kbps: u32,
+    pub recommended_fps: u16,
+    pub congestion_level: CongestionLevel,
+    pub should_request_idr: bool,
+    pub reason: AbrAdjustmentReason,
+}
+
+pub(crate) struct CongestionSignals {
+    pub(crate) standing_queue_delay_ms: f32,
+    pub(crate) instant_loss_pct: f32,
+    pub(crate) delta_dropped: u64,
+    pub(crate) delta_stream_resets: u64,
+    pub(crate) is_idle_window: bool,
+}
+
+pub(crate) struct BitrateEvalCtx<'a> {
+    pub(crate) congestion: CongestionLevel,
+    pub(crate) signals: &'a CongestionSignals,
+    pub(crate) path_changed: bool,
+    pub(crate) path_upgraded: bool,
+    pub(crate) sampled_at: Instant,
+    pub(crate) cap_kbps: f32,
+    pub(crate) effective_rtt_u32: u32,
+}
+
+/// 基于短窗最小 RTT 排队延迟、空闲冻结（`IdleHold`）、唤醒预热与指数震荡退避的自适应码率控制器。
+#[derive(Clone, Debug)]
+pub struct AbrController {
+    pub(crate) config: AbrConfig,
+    pub(crate) current_bitrate_kbps: f32,
+    pub(crate) current_fps: u16,
+    pub(crate) last_path: TransportPathKind,
+    pub(crate) last_quic_path_id: Option<PathId>,
+    pub(crate) rtt_window: SlidingMinRttTracker,
+    pub(crate) baseline_rtt_ms: Option<f32>,
+    pub(crate) smoothed_rtt_ms: Option<f32>,
+    pub(crate) last_raw_rtt_ms: Option<f32>,
+    pub(crate) smoothed_jitter_ms: f32,
+    pub(crate) smoothed_loss_pct: f32,
+    pub(crate) last_dropped_frames: u64,
+    pub(crate) prev_congestion: CongestionLevel,
+    pub(crate) mild_streak: u8,
+    pub(crate) healthy_streak: u8,
+    pub(crate) cooldown_ticks: u8,
+    pub(crate) oscillation_streak: u8,
+    pub(crate) in_idle_hold: bool,
+    pub(crate) idle_hold_ticks: u8,
+    pub(crate) bbr_warmup_ticks: u8,
+    pub(crate) last_congestion_at: Option<Instant>,
+    pub(crate) last_congestion_bitrate_kbps: Option<f32>,
+    pub(crate) last_update_at: Option<Instant>,
+    pub(crate) uu_runtime: UuSessionRuntime,
+}
+
+impl AbrController {
+    /// 使用指定调优参数创建 ABR 控制器，并钳位初始码率与帧率。
+    pub fn new(config: AbrConfig) -> Self {
+        let initial_bitrate = config
+            .initial_bitrate_kbps
+            .clamp(config.min_bitrate_kbps, config.max_bitrate_kbps);
+        let initial_fps = config.max_fps.max(config.min_fps);
+        Self {
+            config,
+            current_bitrate_kbps: initial_bitrate as f32,
+            current_fps: initial_fps,
+            last_path: TransportPathKind::Connecting,
+            last_quic_path_id: None,
+            rtt_window: SlidingMinRttTracker::new(),
+            baseline_rtt_ms: None,
+            smoothed_rtt_ms: None,
+            last_raw_rtt_ms: None,
+            smoothed_jitter_ms: 0.0,
+            smoothed_loss_pct: 0.0,
+            last_dropped_frames: 0,
+            prev_congestion: CongestionLevel::Healthy,
+            mild_streak: 0,
+            healthy_streak: 0,
+            cooldown_ticks: 0,
+            oscillation_streak: 0,
+            in_idle_hold: false,
+            idle_hold_ticks: 0,
+            bbr_warmup_ticks: 0,
+            last_congestion_at: None,
+            last_congestion_bitrate_kbps: None,
+            last_update_at: None,
+            // 默认关闭 UU 增强以保持既有单元测试与原生行为 100% 兼容，生产路径由设置显式开启。
+            uu_runtime: UuSessionRuntime::new(UuEngineConfig::off()),
+        }
+    }
+
+    /// 链式启用或配置 UU 企业级网络算法开关。
+    pub fn with_uu_engine(mut self, uu_config: UuEngineConfig) -> Self {
+        self.uu_runtime.reconfigure(uu_config);
+        self
+    }
+
+    /// 运行期热切换 UU 企业级算法开关（零断链即时生效）。
+    pub fn set_uu_engine_config(&mut self, uu_config: UuEngineConfig) {
+        self.uu_runtime.reconfigure(uu_config);
+    }
+
+    /// 导出当前会话的 UU 算法实时运行态遥测快照（供 HUD 与诊断面板展示）。
+    pub fn uu_telemetry(&self) -> UuEngineTelemetry {
+        self.uu_runtime.telemetry_snapshot()
+    }
+
+    /// 基于领域 `StreamProfile` 快速构造 ABR 控制器。
+    pub fn from_profile(profile: &StreamProfile) -> Self {
+        Self::new(AbrConfig::from_profile(profile))
+    }
+
+    /// 热更新目标 `StreamProfile` 上下限（如控制中心切换画质档位或帧率），不断开连接即刻生效。
+    pub fn reconfigure_from_profile(&mut self, profile: &StreamProfile) {
+        let new_config = AbrConfig::from_profile(profile);
+        let max_increased = new_config.max_bitrate_kbps > self.config.max_bitrate_kbps;
+        let fps_increased = new_config.max_fps > self.config.max_fps;
+        let last_rtt_ms = self.last_raw_rtt_ms.unwrap_or(0.0).ceil().max(0.0) as u32;
+        let path_cap = new_config.effective_path_bitrate_cap(self.last_path, last_rtt_ms) as f32;
+
+        if self.prev_congestion == CongestionLevel::Healthy && max_increased {
+            let boost = (new_config.initial_bitrate_kbps as f32).min(path_cap);
+            self.current_bitrate_kbps = self.current_bitrate_kbps.max(boost);
+        }
+        self.current_bitrate_kbps = self.current_bitrate_kbps.clamp(
+            new_config.min_bitrate_kbps as f32,
+            new_config.max_bitrate_kbps as f32,
+        );
+
+        if self.prev_congestion == CongestionLevel::Healthy
+            && fps_increased
+            && matches!(
+                self.last_path,
+                TransportPathKind::DirectLan | TransportPathKind::DirectWan
+            )
+        {
+            self.current_fps = self.current_fps.max(new_config.max_fps);
+        }
+        self.current_fps = self
+            .current_fps
+            .clamp(new_config.min_fps, new_config.max_fps);
+        self.config = new_config;
+    }
+
+    /// 返回当前生效的平滑推荐码率（kbps）。
+    pub fn current_bitrate_kbps(&self) -> u32 {
+        self.current_bitrate_kbps.round() as u32
+    }
+
+    /// 返回当前生效的推荐帧率（fps）。
+    pub fn current_fps(&self) -> u16 {
+        self.current_fps
+    }
+
+    /// 返回当前是否处于静态桌面空闲冻结态（`IdleHold`）。
+    pub fn is_in_idle_hold(&self) -> bool {
+        self.in_idle_hold
+    }
+
+    /// 返回当前 `1s` 短滑动窗口内追踪到的最小 RTT（毫秒）。
+    pub fn window_min_rtt_ms(&self) -> Option<f32> {
+        self.rtt_window.window_min_rtt_ms()
+    }
+
+    /// 返回当前 `20s` 滑动基线最小 RTT（毫秒）。
+    pub fn baseline_rtt_ms(&self) -> Option<f32> {
+        self.baseline_rtt_ms
+    }
+
+    /// 返回当前平滑估算的 RTT 抖动（毫秒）。
+    pub fn smoothed_jitter_ms(&self) -> f32 {
+        self.smoothed_jitter_ms
+    }
+
+    /// 返回当前平滑后的丢包率百分比。
+    pub fn smoothed_loss_pct(&self) -> f32 {
+        self.smoothed_loss_pct
+    }
+
+    /// 输入一条基础链路采样（默认假定窗口内存在活跃常规帧，向后兼容既有调用方）。
+    pub fn observe(&mut self, sample: &AbrSample) -> AbrDecision {
+        self.observe_internal(sample, None)
+    }
+
+    /// 输入携带微秒浮点 RTT、滑动最小 RTT、QUIC `PathId` 与保活帧区分信息的完整采样。
+    pub fn observe_with_activity(
+        &mut self,
+        sample: &AbrSample,
+        activity: AbrLinkActivity,
+    ) -> AbrDecision {
+        self.observe_internal(sample, Some(activity))
+    }
+
+    /// 统一处理单次 ABR 采样更新：执行节流门禁、`path_kind`/`path_id` 切换基线重置、拥塞判定与平滑限幅。
+    fn observe_internal(
+        &mut self,
+        sample: &AbrSample,
+        activity: Option<AbrLinkActivity>,
+    ) -> AbrDecision {
+        let path_changed =
+            self.last_update_at.is_some() && sample.stats.path_kind != self.last_path;
+        let incoming_path_id = activity.and_then(|act| act.quic_path_id);
+        let quic_path_id_changed = match (self.last_quic_path_id, incoming_path_id) {
+            (Some(prev_id), Some(cur_id)) => prev_id != cur_id,
+            _ => false,
+        };
+
+        if let Some(last_at) = self.last_update_at
+            && !path_changed
+            && !quic_path_id_changed
+            && sample.sampled_at.saturating_duration_since(last_at)
+                < self.config.min_update_interval
+        {
+            return AbrDecision {
+                recommended_bitrate_kbps: self.current_bitrate_kbps(),
+                recommended_fps: self.current_fps,
+                congestion_level: self.prev_congestion,
+                should_request_idr: false,
+                reason: AbrAdjustmentReason::Throttled,
+            };
+        }
+
+        let delta_dropped = sample
+            .dropped_video_frames
+            .saturating_sub(self.last_dropped_frames);
+        self.last_dropped_frames = sample.dropped_video_frames;
+        self.last_update_at = Some(sample.sampled_at);
+        if let Some(pid) = incoming_path_id {
+            self.last_quic_path_id = Some(pid);
+        } else if path_changed {
+            self.last_quic_path_id = None;
+        }
+
+        let prev_path = self.last_path;
+        let path_upgraded =
+            path_changed && path_tier(sample.stats.path_kind) > path_tier(prev_path);
+        if path_changed || quic_path_id_changed {
+            self.rtt_window.reset();
+            self.uu_runtime.alr.reset();
+            self.uu_runtime.traffic_monitor.reset();
+            self.baseline_rtt_ms = None;
+            self.smoothed_rtt_ms = None;
+            self.last_raw_rtt_ms = None;
+            self.smoothed_jitter_ms = 0.0;
+            self.mild_streak = 0;
+            self.healthy_streak = 0;
+            self.cooldown_ticks = 0;
+            self.bbr_warmup_ticks = 0;
+            if path_upgraded || quic_path_id_changed {
+                self.oscillation_streak = 0;
+                self.last_congestion_at = None;
+                self.last_congestion_bitrate_kbps = None;
+            }
+        }
+        self.last_path = sample.stats.path_kind;
+
+        let standing_queue_delay_ms =
+            self.update_rtt_jitter_and_loss(sample.sampled_at, &sample.stats, activity);
+
+        let is_idle_window = activity.is_some_and(|act| {
+            act.window_sent_packets == Some(0) || act.regular_video_frames_sent == 0
+        });
+        let delta_stream_resets = activity.map_or(0, |act| act.delta_stream_resets);
+
+        let signals = CongestionSignals {
+            standing_queue_delay_ms,
+            instant_loss_pct: sample.stats.packet_loss_pct.clamp(0.0, 100.0),
+            delta_dropped,
+            delta_stream_resets,
+            is_idle_window,
+        };
+        let congestion = self.classify_congestion(&signals);
+        let rtt_override = activity.and_then(|act| act.rtt_ms_f32);
+        let effective_rtt_u32 = rtt_override
+            .map(|ms| {
+                if ms <= 0.0 {
+                    0
+                } else {
+                    ms.ceil().max(1.0) as u32
+                }
+            })
+            .unwrap_or(sample.stats.rtt_ms);
+        let cap_kbps = self
+            .config
+            .effective_path_bitrate_cap(sample.stats.path_kind, effective_rtt_u32)
+            as f32;
+        let relay_emergency = matches!(
+            sample.stats.path_kind,
+            TransportPathKind::Relay | TransportPathKind::Connecting
+        ) && effective_rtt_u32 >= 500;
+        let floor_kbps = if relay_emergency {
+            self.config
+                .min_bitrate_kbps
+                .min(RELAY_EMERGENCY_MIN_BITRATE_KBPS)
+                .min(self.config.max_bitrate_kbps) as f32
+        } else {
+            self.config.min_bitrate_kbps as f32
+        };
+
+        // `[U5]` 旁路流量限速感知：观测吞吐平台与 RTT 形态（仅在开关启用时计算）。
+        let rtt_f32 = rtt_override.unwrap_or(sample.stats.rtt_ms as f32).max(0.0);
+        let win_min = self.rtt_window.window_min_rtt_ms().unwrap_or(rtt_f32);
+        self.uu_runtime.traffic_monitor.observe(
+            true,
+            TrafficWindowSample {
+                target_bitrate_kbps: self.current_bitrate_kbps(),
+                actual_bitrate_kbps: sample
+                    .stats
+                    .tx_bitrate_kbps
+                    .max(sample.stats.rx_bitrate_kbps),
+                rtt_min_ms: win_min,
+                rtt_max_ms: rtt_f32.max(win_min),
+                rtt_mean_ms: self.smoothed_rtt_ms.unwrap_or(rtt_f32),
+                loss_pct: signals.instant_loss_pct,
+            },
+            self.config.min_update_interval.as_millis() as u64,
+        );
+
+        // `[U8]` 更新实时 FEC 档位遥测（LAN 自动旁路，公网按丢包切换）。
+        self.uu_runtime.update_fec_state(
+            sample.stats.path_kind,
+            signals.instant_loss_pct,
+            false,
+            0,
+        );
+
+        // `[U1]` UU ALR 严格样本冻结 + 唤醒 2x 有界快探测（关闭总开关或子开关时严格 PassThrough）。
+        let alr_action = self.uu_runtime.alr.evaluate(
+            is_idle_window,
+            congestion != CongestionLevel::Healthy,
+            self.current_bitrate_kbps,
+            cap_kbps,
+        );
+
+        let was_in_warmup = self.bbr_warmup_ticks > 0 && !is_idle_window;
+        let (raw_target, reason, should_request_idr) = match alr_action {
+            AlrProbeAction::FreezeSample { held_bitrate_kbps } if !path_changed => {
+                self.in_idle_hold = true;
+                (
+                    held_bitrate_kbps.clamp(floor_kbps, cap_kbps),
+                    AbrAdjustmentReason::IdleHold,
+                    false,
+                )
+            }
+            AlrProbeAction::FastWakeupProbe {
+                target_bitrate_kbps,
+            } if !path_changed => {
+                self.in_idle_hold = false;
+                self.bbr_warmup_ticks = 0;
+                (
+                    target_bitrate_kbps.clamp(floor_kbps, cap_kbps),
+                    AbrAdjustmentReason::AlrFastWakeup,
+                    false,
+                )
+            }
+            _ => self.compute_target_bitrate(BitrateEvalCtx {
+                congestion,
+                signals: &signals,
+                path_changed,
+                path_upgraded,
+                sampled_at: sample.sampled_at,
+                cap_kbps,
+                effective_rtt_u32,
+            }),
+        };
+
+        let is_extreme = relay_emergency
+            || signals.instant_loss_pct >= self.config.extreme_loss_pct
+            || self.smoothed_loss_pct >= self.config.extreme_loss_pct;
+        let bounded_target = if (path_upgraded && congestion == CongestionLevel::Healthy)
+            || reason == AbrAdjustmentReason::AlrFastWakeup
+        {
+            raw_target.clamp(floor_kbps, cap_kbps)
+        } else {
+            self.apply_smoothing_and_slew_limit(
+                raw_target.clamp(floor_kbps, cap_kbps),
+                congestion,
+                path_changed,
+                is_extreme,
+                was_in_warmup,
+            )
+        };
+        self.current_bitrate_kbps = bounded_target.clamp(floor_kbps, cap_kbps);
+        self.prev_congestion = congestion;
+
+        if reason != AbrAdjustmentReason::IdleHold {
+            self.update_target_fps(
+                congestion,
+                sample.stats.path_kind,
+                effective_rtt_u32,
+                path_upgraded,
+            );
+        }
+
+        AbrDecision {
+            recommended_bitrate_kbps: self.current_bitrate_kbps(),
+            recommended_fps: self.current_fps,
+            congestion_level: congestion,
+            should_request_idr,
+            reason,
+        }
+    }
+}

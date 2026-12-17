@@ -1,0 +1,457 @@
+//! 主控端与被控端虚拟麦注入共用的超低延迟自适应音频播放器（`CpalAudioPlayer`）：
+//! 1. 内置 `AdaptiveJitterBuffer`（`seq` 有序重排、`20ms` 起播预缓冲、`60ms` 动态裁剪）+
+//!    真 Opus 解码器（支持 In-band FEC 与丢包原生 PLC 隐藏）；
+//! 2. 任何缓冲欠载、恢复起播或超限裁剪边界强制执行 **5ms（48kHz 下 240 samples/ch）线性交叉淡入淡出**，
+//!    彻底根除网络抖动噼啪爆音；
+//! 3. 实时输出回调无锁旁路投递扬声器真实输出波形至 `AudioRenderReferenceTap`，驱动本地麦克风 WebRTC AEC3；
+//! 4. 支持耳机/蓝牙热插拔自动无缝重建及按设备 ID/名称运行时热切换（保持静音与音量状态不丢失）。
+//!
+//! @author kongweiguang
+
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    },
+    time::Instant,
+};
+
+use cpal::{Stream, StreamConfig, traits::DeviceTrait};
+use nndesk_application::{
+    AppError,
+    ports::media::{AudioFrame, AudioPlayer},
+};
+use tracing::{debug, info, warn};
+
+pub use crate::audio::devices::{
+    is_virtual_mic_render_endpoint_name, probe_virtual_mic_render_device,
+};
+use crate::audio::{
+    AdaptiveJitterBuffer, AudioDeviceBrief, AudioHotRebindTracker, AudioRenderReferenceTap,
+    DEFAULT_AUDIO_REBIND_BACKOFF, JitterBufferStats, STREAM_AUDIO_CHANNELS,
+    STREAM_AUDIO_SAMPLE_RATE, StatefulResampler,
+    cpal_stream::build_f32_output_stream_from_device,
+    default_playback_reference_tap,
+    devices::{
+        enumerate_audio_output_devices, normalize_device_selector, resolve_output_device,
+        try_open_with_default_fallback,
+    },
+    opus_codec::PlayerPacketDecoder,
+};
+
+/// 48kHz 到非标准声卡采样率重采样每次拉取的步进帧数（5ms = 240 frames/ch @ 48kHz）。
+const RESAMPLE_PULL_FRAMES_48K: usize = 240;
+
+/// 受互斥锁保护的自适应抗抖动解码与有状态重采样核心。
+struct PlaybackPipeline {
+    jitter: AdaptiveJitterBuffer,
+    decoder: PlayerPacketDecoder,
+    resampler: StatefulResampler,
+    pull_48k_scratch: Vec<f32>,
+    resampled_scratch: Vec<f32>,
+    device_fifo: VecDeque<f32>,
+    direct_48k_stereo: bool,
+}
+
+impl PlaybackPipeline {
+    /// 构建适配目标输出声卡采样率与声道数的解码抗抖动流水线。
+    fn new(dst_rate: u32, dst_channels: usize) -> Result<Self, AppError> {
+        let safe_ch = dst_channels.max(1);
+        let direct_48k_stereo =
+            dst_rate == STREAM_AUDIO_SAMPLE_RATE && safe_ch == usize::from(STREAM_AUDIO_CHANNELS);
+        Ok(Self {
+            jitter: AdaptiveJitterBuffer::new(
+                STREAM_AUDIO_SAMPLE_RATE,
+                usize::from(STREAM_AUDIO_CHANNELS),
+            ),
+            decoder: PlayerPacketDecoder::new_stereo()?,
+            resampler: StatefulResampler::new(
+                STREAM_AUDIO_SAMPLE_RATE,
+                usize::from(STREAM_AUDIO_CHANNELS),
+                dst_rate,
+                safe_ch,
+            ),
+            pull_48k_scratch: vec![
+                0.0;
+                RESAMPLE_PULL_FRAMES_48K * usize::from(STREAM_AUDIO_CHANNELS)
+            ],
+            resampled_scratch: Vec::with_capacity(RESAMPLE_PULL_FRAMES_48K * safe_ch * 2),
+            device_fifo: VecDeque::with_capacity(RESAMPLE_PULL_FRAMES_48K * safe_ch * 4),
+            direct_48k_stereo,
+        })
+    }
+
+    /// 推入到达的网络音频包（自动重排、Opus 解码与 60ms 水位交叉淡化裁剪）。
+    fn push_frame(&mut self, frame: &AudioFrame) -> Result<(), AppError> {
+        self.jitter
+            .push_packet(frame.seq, frame.frame_ms, &frame.payload, &mut self.decoder)
+    }
+
+    /// 弹出已对齐到声卡原生采样率与声道的平滑无爆音浮点样本写入 `dst`。
+    fn pop_device_samples(&mut self, dst: &mut [f32]) {
+        if self.direct_48k_stereo {
+            if self.jitter.pop_samples(dst, &mut self.decoder).is_err() {
+                dst.fill(0.0);
+            }
+            return;
+        }
+
+        while self.device_fifo.len() < dst.len() {
+            if self
+                .jitter
+                .pop_samples(&mut self.pull_48k_scratch, &mut self.decoder)
+                .is_err()
+            {
+                self.pull_48k_scratch.fill(0.0);
+            }
+            self.resampler
+                .process(&self.pull_48k_scratch, &mut self.resampled_scratch);
+            if self.resampled_scratch.is_empty() {
+                break;
+            }
+            self.device_fifo
+                .extend(self.resampled_scratch.iter().copied());
+        }
+
+        for slot in dst.iter_mut() {
+            *slot = self.device_fifo.pop_front().unwrap_or(0.0);
+        }
+    }
+}
+
+/// 渲染回调与推流线程共享的播放引擎状态。
+struct SharedPlaybackState {
+    pipeline: Mutex<PlaybackPipeline>,
+    dst_rate: u32,
+    dst_channels: usize,
+    muted: AtomicBool,
+    volume_bits: AtomicU32,
+    reference_tap: Option<Arc<AudioRenderReferenceTap>>,
+}
+
+impl SharedPlaybackState {
+    /// 创建共享播放状态并继承静音、音量与 AEC 参考流句柄。
+    fn new(
+        dst_rate: u32,
+        dst_channels: usize,
+        muted: bool,
+        volume: f32,
+        reference_tap: Option<Arc<AudioRenderReferenceTap>>,
+    ) -> Result<Self, AppError> {
+        let pipeline = PlaybackPipeline::new(dst_rate, dst_channels)?;
+        Ok(Self {
+            pipeline: Mutex::new(pipeline),
+            dst_rate,
+            dst_channels: dst_channels.max(1),
+            muted: AtomicBool::new(muted),
+            volume_bits: AtomicU32::new(volume.clamp(0.0, 1.0).to_bits()),
+            reference_tap,
+        })
+    }
+
+    /// 填充声卡输出切片，应用静音/音量增益，并将实际送往物理声卡的波形无锁旁路给 AEC3 参考端。
+    fn render_into_f32(&self, dst: &mut [f32]) {
+        let muted = self.muted.load(Ordering::Relaxed);
+        let volume = f32::from_bits(self.volume_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0);
+        {
+            let mut guard = self.pipeline.lock().unwrap_or_else(|p| p.into_inner());
+            guard.pop_device_samples(dst);
+        }
+
+        let gain = if muted { 0.0 } else { volume };
+        for sample in dst.iter_mut() {
+            *sample = (*sample * gain).clamp(-1.0, 1.0);
+        }
+
+        if let Some(tap) = &self.reference_tap {
+            tap.push_rendered_interleaved(dst, self.dst_rate, self.dst_channels);
+        }
+    }
+}
+
+/// 基于 `cpal`、真 Opus 自适应 JitterBuffer 与设备热切换监听的低延迟音频播放器。
+pub struct CpalAudioPlayer {
+    stream: Option<Stream>,
+    state: Arc<SharedPlaybackState>,
+    rebind: AudioHotRebindTracker,
+    selected_device: Option<String>,
+    strict_fixed_endpoint: bool,
+    #[cfg(windows)]
+    _wasapi_watcher: Option<crate::audio::win_wasapi_notify::WasapiDefaultDeviceWatcher>,
+}
+
+// SAFETY: `CpalAudioPlayer` 封装已启动的后台 `cpal::Stream`、`Arc<SharedPlaybackState>` 与受管 MTA 监听器。
+unsafe impl Send for CpalAudioPlayer {}
+
+impl CpalAudioPlayer {
+    /// 打开系统默认音频输出设备并启动实时播放流，自动绑定进程默认 AEC3 参考旁路句柄与默认设备热切换监听。
+    pub fn new() -> Result<Self, AppError> {
+        Self::new_with_reference_tap(None, Some(default_playback_reference_tap()))
+    }
+
+    /// 按可选输出设备 ID/名称（`None` 或 `"default"` 跟随系统默认输出）打开播放器并挂接默认 AEC3 参考流。
+    pub fn new_with_device(device_selector: Option<&str>) -> Result<Self, AppError> {
+        Self::new_with_reference_tap(device_selector, Some(default_playback_reference_tap()))
+    }
+
+    /// 按可选输出设备选择器与显式 AEC3 参考音频句柄打开播放器（供多会话隔离或确定性测试使用）。
+    pub fn new_with_reference_tap(
+        device_selector: Option<&str>,
+        reference_tap: Option<Arc<AudioRenderReferenceTap>>,
+    ) -> Result<Self, AppError> {
+        let normalized = normalize_device_selector(device_selector);
+        #[cfg(windows)]
+        let (wasapi_watcher, epoch_handle) =
+            match crate::audio::win_wasapi_notify::WasapiDefaultDeviceWatcher::new_render_watcher()
+            {
+                Ok(w) => {
+                    let handle = w.epoch_handle();
+                    (Some(w), handle)
+                }
+                Err(err) => {
+                    warn!("注册 WASAPI 播放设备监听器失败，仅依赖流失效回调热重建：{err}");
+                    (None, Arc::new(AtomicU64::new(0)))
+                }
+            };
+        #[cfg(not(windows))]
+        let epoch_handle = Arc::new(AtomicU64::new(0));
+
+        let rebind = AudioHotRebindTracker::new(epoch_handle, DEFAULT_AUDIO_REBIND_BACKOFF);
+        let (stream, state) = build_playback_stream(
+            normalized.as_deref(),
+            false,
+            1.0,
+            reference_tap,
+            rebind.invalidated_flag(),
+        )?;
+
+        Ok(Self {
+            stream: Some(stream),
+            state,
+            rebind,
+            selected_device: normalized,
+            strict_fixed_endpoint: false,
+            #[cfg(windows)]
+            _wasapi_watcher: wasapi_watcher,
+        })
+    }
+
+    /// 按设备名精确打开指定音频输出端点（如被控端虚拟麦克风渲染端点 `CABLE Input`）。
+    ///
+    /// 安全铁律：
+    /// - 名称为空或目标设备不存在时立即报错，**严禁回退至系统默认物理扬声器**；
+    /// - 不订阅默认播放设备切换通知，也不向主控端 AEC 参考流写入样本。
+    pub fn new_for_device_name(device_name: &str) -> Result<Self, AppError> {
+        let trimmed = device_name.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::Media("音频输出设备名称不能为空".to_owned()));
+        }
+        let rebind =
+            AudioHotRebindTracker::new(Arc::new(AtomicU64::new(0)), DEFAULT_AUDIO_REBIND_BACKOFF);
+        let (stream, state) =
+            build_playback_stream(Some(trimmed), false, 1.0, None, rebind.invalidated_flag())?;
+
+        Ok(Self {
+            stream: Some(stream),
+            state,
+            rebind,
+            selected_device: Some(trimmed.to_owned()),
+            strict_fixed_endpoint: true,
+            #[cfg(windows)]
+            _wasapi_watcher: None,
+        })
+    }
+
+    /// 运行时无缝热切换本地播放输出设备：
+    /// 先只读验证目标设备存在（无效时不打断原流），随后显式先释放旧流句柄再启动新流（内置新重采样器与 5ms 淡入斜坡），
+    /// 并递增 `AudioRenderReferenceTap` 代数通知本地麦克风 AEC3 重置声学参考延迟状态。
+    pub fn select_device(&mut self, device_selector: Option<&str>) -> Result<(), AppError> {
+        if self.strict_fixed_endpoint && device_selector.is_none_or(|s| s.trim().is_empty()) {
+            return Err(AppError::Media(
+                "虚拟麦克风专用播放器禁止切回默认物理扬声器".to_owned(),
+            ));
+        }
+        let normalized = normalize_device_selector(device_selector);
+        {
+            let host = cpal::default_host();
+            let _ = resolve_output_device(&host, normalized.as_deref())?;
+        }
+        let muted = self.state.muted.load(Ordering::Relaxed);
+        let volume = f32::from_bits(self.state.volume_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0);
+        let tap = self.state.reference_tap.clone();
+
+        // 先显式停止并关闭旧播放流句柄，防止同一声卡子端点句柄独占冲突。
+        self.stream = None;
+        let (new_stream, new_state) = build_playback_stream(
+            normalized.as_deref(),
+            muted,
+            volume,
+            tap.clone(),
+            self.rebind.invalidated_flag(),
+        )?;
+        if let Some(t) = &tap {
+            t.notify_render_device_changed(new_state.dst_rate);
+        }
+        self.stream = Some(new_stream);
+        self.state = new_state;
+        self.selected_device = normalized;
+        self.rebind.record_rebind_success(Instant::now());
+        Ok(())
+    }
+
+    /// 返回当前显式选定的输出设备标识符（`None` 表示跟随系统默认输出设备）。
+    pub fn selected_device(&self) -> Option<&str> {
+        self.selected_device.as_deref()
+    }
+
+    /// 返回当前播放器绑定的远端播放参考流句柄（供麦克风 AEC3 显式挂接）。
+    pub fn reference_tap(&self) -> Option<Arc<AudioRenderReferenceTap>> {
+        self.state.reference_tap.clone()
+    }
+
+    /// 返回内部自适应抗抖动缓冲统计快照（供监控与测试校验）。
+    pub fn jitter_stats(&self) -> JitterBufferStats {
+        self.state
+            .pipeline
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .jitter
+            .stats()
+    }
+
+    /// 主动触发一次播放设备热重绑检查。
+    pub fn trigger_device_rebind(&self) {
+        self.rebind.bump_epoch();
+    }
+
+    /// 返回自创建以来成功完成的热重绑次数。
+    pub fn rebind_count(&self) -> u64 {
+        self.rebind.rebind_count()
+    }
+
+    /// 若检测到默认设备切换或旧流失效，释放旧流并按原目标无缝重建且继承静音/音量设置。
+    fn maybe_rebind_stream(&mut self) {
+        let now = Instant::now();
+        if !self
+            .rebind
+            .should_attempt_rebind(self.stream.is_none(), now)
+        {
+            return;
+        }
+        let muted = self.state.muted.load(Ordering::Relaxed);
+        let volume = f32::from_bits(self.state.volume_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0);
+        let tap = self.state.reference_tap.clone();
+        self.stream = None;
+
+        let allow_fallback = !self.strict_fixed_endpoint;
+        let flag = self.rebind.invalidated_flag();
+        match try_open_with_default_fallback(
+            self.selected_device.as_deref(),
+            allow_fallback,
+            |target| build_playback_stream(target, muted, volume, tap.clone(), Arc::clone(&flag)),
+        ) {
+            Ok(((new_stream, new_state), fell_back_to_default)) => {
+                if fell_back_to_default {
+                    info!(
+                        previous = self.selected_device.as_deref().unwrap_or(""),
+                        "已选定的播放输出设备已拔出离线，播放器已优雅回退至系统默认输出设备"
+                    );
+                    self.selected_device = None;
+                }
+                if let Some(t) = &tap {
+                    t.notify_render_device_changed(new_state.dst_rate);
+                }
+                self.stream = Some(new_stream);
+                self.state = new_state;
+                self.rebind.record_rebind_success(now);
+                debug!(
+                    rebind_count = self.rebind.rebind_count(),
+                    rate = self.state.dst_rate,
+                    channels = self.state.dst_channels,
+                    target = self.selected_device.as_deref().unwrap_or("<default>"),
+                    "音频播放流已无缝热重绑至目标输出设备"
+                );
+            }
+            Err(err) => {
+                self.rebind.record_rebind_failure(now);
+                warn!("音频播放流热重绑暂未就绪，稍后自动重试：{err}");
+            }
+        }
+    }
+}
+
+impl AudioPlayer for CpalAudioPlayer {
+    fn play(&mut self, frame: &AudioFrame) -> Result<(), AppError> {
+        self.maybe_rebind_stream();
+        if self.stream.is_none()
+            || frame.payload.is_empty()
+            || frame.channels == 0
+            || frame.sample_rate == 0
+        {
+            return Ok(());
+        }
+        let mut guard = self
+            .state
+            .pipeline
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard.push_frame(frame)
+    }
+
+    fn set_muted(&mut self, muted: bool) {
+        self.state.muted.store(muted, Ordering::Relaxed);
+    }
+
+    fn set_volume(&mut self, volume: f32) {
+        let clamped = if volume.is_finite() {
+            volume.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.state
+            .volume_bits
+            .store(clamped.to_bits(), Ordering::Relaxed);
+    }
+
+    fn list_devices(&self) -> Result<Vec<AudioDeviceBrief>, AppError> {
+        Ok(enumerate_audio_output_devices())
+    }
+
+    fn select_device(&mut self, device_id: Option<&str>) -> Result<(), AppError> {
+        Self::select_device(self, device_id)
+    }
+}
+
+/// 在目标输出设备上构建并启动 `cpal` 实时播放流（支持 `F32`/`I16`/`U16`/`I32` 及 `1ch/2ch/5.1/7.1` 格式）。
+fn build_playback_stream(
+    target_device: Option<&str>,
+    muted: bool,
+    volume: f32,
+    reference_tap: Option<Arc<AudioRenderReferenceTap>>,
+    invalidated: Arc<AtomicBool>,
+) -> Result<(Stream, Arc<SharedPlaybackState>), AppError> {
+    let host = cpal::default_host();
+    let device = resolve_output_device(&host, target_device)?;
+    let supported = device
+        .default_output_config()
+        .map_err(|err| AppError::Media(format!("获取音频输出设备配置失败：{err}")))?;
+    let sample_format = supported.sample_format();
+    let stream_config: StreamConfig = supported.into();
+    let state = Arc::new(SharedPlaybackState::new(
+        stream_config.sample_rate,
+        usize::from(stream_config.channels),
+        muted,
+        volume,
+        reference_tap,
+    )?);
+    let state_for_cb = Arc::clone(&state);
+    let stream = build_f32_output_stream_from_device(
+        &device,
+        sample_format,
+        stream_config,
+        invalidated,
+        move |data| state_for_cb.render_into_f32(data),
+    )?;
+    Ok((stream, state))
+}
